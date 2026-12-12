@@ -13,6 +13,10 @@
     "test": "node --test --test-concurrency=1 \"test/**/*.test.js\"",
     "remove-sample-data": "node scripts/remove-sample-data.js",
     "remove-all-members": "node scripts/remove-all-members.js",
+    "remove-member": "node scripts/remove-member.js",
+    "remove-kadiwa-sales": "node scripts/remove-kadiwa-sales.js",
+    "remove-machinery-records": "node scripts/remove-machinery-records.js",
+    "remove-share-capital": "node scripts/remove-share-capital.js",
     "remove-machinery-kadiwa": "node scripts/remove-machinery-kadiwa.js",
     "test:unit": "node --experimental-vm-modules --no-warnings node_modules/jest/bin/jest.js"
   },
