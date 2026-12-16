@@ -9,8 +9,8 @@ import { formatDateOnly, isValidDateOnly, todayDateOnly } from '../utils/dates.j
 import { badRequest, cleanString, conflict, currentUserId, getRequestMeta, notFound, optionalString, paginationMeta, parseId, parsePagination } from '../utils/http.js';
 import { centsToString, parseMoneyInput, toCents } from '../utils/money.js';
 import {
-  BAGS_RECEIVED_SQL, BAG_UNITS, CLIENT_CATEGORIES, CROPPING_PERIODS, SEASONS, SERVICE_UNITS, FeeInputError, computeServiceFee, findRateForDate, fromScaled, rateForClient,
-  seasonForDate, toScaled,
+  BAGS_RECEIVED_SQL, BAG_UNITS, CLIENT_CATEGORIES, CROPPING_PERIODS, CROPS, CROP_LABELS, SEASONS, SERVICE_UNITS, FeeInputError, computeServiceFee, findRateForDate, fromScaled, rateForClient,
+  ratesForCrop, seasonForDate, toScaled,
 } from '../services/machineryFees.js';
 import { EXPENSE_CATEGORIES, buildPhilmechReport } from '../services/philmechReport.js';
 import { notifyMember } from '../services/notificationService.js';
@@ -24,7 +24,7 @@ const serviceSelect = `
   SELECT s.id, s.machinery_id AS "machineryId", m.name AS "machineryName", s.service_type AS "serviceType",
          s.service_date AS "serviceDate", s.cropping_period AS "croppingPeriod", s.year,
          s.client_category AS "clientCategory", s.member_id AS "memberDatabaseId", mb.member_number AS "memberNumber",
-         s.client_name AS "clientName", s.client_address AS "clientAddress", s.unit, s.season,
+         s.client_name AS "clientName", s.client_address AS "clientAddress", s.unit, s.season, s.crop,
          s.area_ha AS "areaHa", s.days, s.total_bags AS "totalBags", s.fee_bags AS "feeBags",
          s.bag_value AS "bagValue", s.kg_per_bag AS "kgPerBag", s.price_per_kg AS "pricePerKg",
          s.rate_id AS "rateId", s.rate_used AS "rateUsed", s.computed_fee_amount AS "computedFeeAmount",
@@ -77,7 +77,7 @@ const expenseSelect = `
   FROM machinery_expenses e JOIN machinery m ON m.id = e.machinery_id`;
 
 const rateSelect = `
-  SELECT id, machinery_id AS "machineryId", service_type AS "serviceType", unit, season, member_rate AS "memberRate",
+  SELECT id, machinery_id AS "machineryId", service_type AS "serviceType", unit, season, crop, member_rate AS "memberRate",
          non_member_rate AS "nonMemberRate", effective_from AS "effectiveFrom", effective_to AS "effectiveTo",
          (SELECT COUNT(*)::int FROM machinery_services s WHERE s.rate_id = machinery_service_rates.id) AS "servicesUsingRate"
   FROM machinery_service_rates`;
@@ -133,6 +133,13 @@ function readSeason(value) {
   return value;
 }
 
+// Optional: rice or corn, the crop of a harvest; empty means rice on a harvest.
+function readCrop(value) {
+  if (value === undefined || value === null || value === '') return null;
+  if (!CROPS.includes(value)) throw badRequest('Crop must be rice or corn.');
+  return value;
+}
+
 // A quote only needs what the fee depends on: machine, service, date,
 // member or non-member, and the quantities.
 function readServiceInput(body, { quote = false } = {}) {
@@ -148,6 +155,7 @@ function readServiceInput(body, { quote = false } = {}) {
     serviceType,
     serviceDate,
     season: readSeason(body.season),
+    crop: readCrop(body.crop),
     croppingPeriod: quote ? null : readPeriod(body.croppingPeriod),
     year: quote ? null : readYear(body.year),
     clientCategory,
@@ -177,17 +185,20 @@ function readServiceInput(body, { quote = false } = {}) {
 async function priceService(db, input) {
   const machine = (await db.query('SELECT id, name, pricing_mode FROM machinery WHERE id = $1', [input.machineryId])).rows[0];
   if (!machine) throw notFound('Machinery not found.');
-  const rates = (await db.query(`${rateSelect} WHERE machinery_id = $1 AND lower(service_type) = lower($2)`, [machine.id, input.serviceType])).rows;
-  if (!rates.length) throw badRequest(`${machine.name} has no ${input.serviceType} rate. Add it in the machine's rates first.`);
+  const allRates = (await db.query(`${rateSelect} WHERE machinery_id = $1 AND lower(service_type) = lower($2)`, [machine.id, input.serviceType])).rows;
+  if (!allRates.length) throw badRequest(`${machine.name} has no ${input.serviceType} rate. Add it in the machine's rates first.`);
+  // Harvesting: the rates of the crop harvested (rice unless corn is chosen).
+  const { crop, rates } = ratesForCrop(allRates, input.crop);
+  if (!rates.length) throw badRequest(`${machine.name} has no ${allRates[0].serviceType} rate for ${CROP_LABELS[crop]}. Add a ${CROP_LABELS[crop]} rate in the machine's rates first.`);
   const season = input.season || seasonForDate(input.serviceDate);
   const rate = findRateForDate(rates, input.serviceType, input.serviceDate, season);
   if (!rate) {
     const seasonal = rates.some((row) => row.season);
-    throw badRequest(`No ${rates[0].serviceType} rate${seasonal ? ` for the ${SEASON_LABELS[season]}` : ''} for ${machine.name} covers ${formatDateOnly(input.serviceDate)}. Add a rate for that date first.`);
+    throw badRequest(`No ${rates[0].serviceType}${crop ? ` (${CROP_LABELS[crop]})` : ''} rate${seasonal ? ` for the ${SEASON_LABELS[season]}` : ''} for ${machine.name} covers ${formatDateOnly(input.serviceDate)}. Add a rate for that date first.`);
   }
   try {
     const fee = computeServiceFee({ unit: rate.unit, rate: rateForClient(rate, input.clientCategory), ...input });
-    return { machine, rate, fee };
+    return { machine, rate, fee, crop: isBagUnit(rate.unit) ? crop || 'rice' : null };
   } catch (error) {
     throw feeError(error);
   }
@@ -226,7 +237,7 @@ async function assertRentalRequest(db, rentalRequestId, machineryId) {
 }
 
 const auditService = (row) => ({
-  machinery_id: row.machineryId, service_type: row.serviceType, service_date: row.serviceDate, season: row.season ?? null, cropping_period: row.croppingPeriod, year: row.year,
+  machinery_id: row.machineryId, service_type: row.serviceType, service_date: row.serviceDate, season: row.season ?? null, crop: row.crop ?? null, cropping_period: row.croppingPeriod, year: row.year,
   client_category: row.clientCategory, client_name: row.clientName, area_ha: row.areaHa, total_bags: row.totalBags, fee_bags: row.feeBags,
   rate_used: row.rateUsed, fee_amount: row.feeAmount, computed_fee_amount: row.computedFeeAmount, fee_override_reason: row.feeOverrideReason,
   amount_paid: row.amountPaid, balance: row.balance, payment_status: row.paymentStatus, operator_name: row.operatorName ?? null,
@@ -279,7 +290,7 @@ export async function createService(req, res) {
   const amountPaid = readMoney(req.body?.amountPaid ?? 0, 'Amount paid');
   const paymentDate = amountPaid > 0 ? readDate(req.body?.paymentDate || input.serviceDate, 'payment date') : null;
   const service = await withTransaction(async (client) => {
-    const { machine, rate, fee } = await priceService(client, input);
+    const { machine, rate, fee, crop } = await priceService(client, input);
     const settled = settleFee(input, fee, rate.unit);
     if (isBagUnit(rate.unit) && amountPaid > 0) throw badRequest('A harvest is paid in hunos (bags), not in pesos: leave the amount paid empty.');
     if (amountPaid > toCents(settled.feeAmount)) throw badRequest('The amount paid is more than the fee.');
@@ -289,12 +300,12 @@ export async function createService(req, res) {
       `INSERT INTO machinery_services (
          machinery_id, service_type, service_date, cropping_period, year, client_category, member_id, client_name, client_address,
          unit, area_ha, days, total_bags, fee_bags, rate_id, rate_used,
-         computed_fee_amount, fee_amount, fee_override_reason, rental_request_id, recorded_by, notes, season, operator_name)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11::numeric, 0), $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
+         computed_fee_amount, fee_amount, fee_override_reason, rental_request_id, recorded_by, notes, season, operator_name, crop)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11::numeric, 0), $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
        RETURNING id`,
       [machine.id, rate.serviceType, input.serviceDate, input.croppingPeriod, input.year, input.clientCategory, who.memberId, who.clientName, who.clientAddress,
         rate.unit, input.areaHa, rate.unit === 'per_day' ? input.days : null, isBagUnit(rate.unit) ? input.totalBags : null, fee.feeBags, rate.id, fee.rateUsed,
-        settled.computedFeeAmount, settled.feeAmount, settled.feeOverrideReason, input.rentalRequestId, currentUserId(req), input.notes, rate.season ?? null, input.operatorName]
+        settled.computedFeeAmount, settled.feeAmount, settled.feeOverrideReason, input.rentalRequestId, currentUserId(req), input.notes, rate.season ?? null, input.operatorName, crop]
     );
     const id = inserted.rows[0].id;
     let paymentId = null;
@@ -303,7 +314,7 @@ export async function createService(req, res) {
         [id, centsToString(amountPaid), paymentDate, 'Paid when the service was recorded', currentUserId(req)])).rows[0].id;
     }
     const row = (await client.query(`${serviceSelect} WHERE s.id = $1`, [id])).rows[0];
-    await createAuditLog({ client, user: req.user, action: 'MACHINERY_SERVICE_RECORDED', module: 'Machinery', entityType: 'machinery_service', entityId: String(id), description: `Recorded ${row.serviceType} for ${row.clientName} on ${machine.name}`, newValues: auditService(row), ...getRequestMeta(req) });
+    await createAuditLog({ client, user: req.user, action: 'MACHINERY_SERVICE_RECORDED', module: 'Machinery', entityType: 'machinery_service', entityId: String(id), description: `Recorded ${row.serviceType}${row.crop ? ` (${row.crop})` : ''} for ${row.clientName} on ${machine.name}`, newValues: auditService(row), ...getRequestMeta(req) });
     if (paymentId) await notifyMachineryPayment(client, row, { paymentId, amount: centsToString(amountPaid), paymentDate });
     return row;
   });
@@ -317,7 +328,7 @@ export async function updateService(req, res) {
   const service = await withTransaction(async (client) => {
     const before = (await client.query(`${serviceSelect} WHERE s.id = $1 FOR UPDATE OF s`, [id])).rows[0];
     if (!before) throw notFound('Service not found.');
-    const { machine, rate, fee } = await priceService(client, input);
+    const { machine, rate, fee, crop } = await priceService(client, input);
     const settled = settleFee(input, fee, rate.unit);
     if (toCents(settled.feeAmount) < toCents(before.amountPaid)) {
       const collected = `₱${Number(before.amountPaid).toLocaleString('en-PH', { minimumFractionDigits: 2 })}`;
@@ -332,11 +343,11 @@ export async function updateService(req, res) {
       `UPDATE machinery_services SET machinery_id = $2, service_type = $3, service_date = $4, cropping_period = $5, year = $6, client_category = $7,
          member_id = $8, client_name = $9, client_address = $10, unit = $11, area_ha = COALESCE($12::numeric, 0), days = $13, total_bags = $14, fee_bags = $15,
          bag_value = NULL, kg_per_bag = NULL, price_per_kg = NULL, rate_id = $16, rate_used = $17, computed_fee_amount = $18, fee_amount = $19,
-         fee_override_reason = $20, rental_request_id = $21, notes = $22, season = $23, operator_name = $24, updated_at = NOW()
+         fee_override_reason = $20, rental_request_id = $21, notes = $22, season = $23, operator_name = $24, crop = $25, updated_at = NOW()
        WHERE id = $1`,
       [id, machine.id, rate.serviceType, input.serviceDate, input.croppingPeriod, input.year, input.clientCategory, who.memberId, who.clientName, who.clientAddress,
         rate.unit, input.areaHa, rate.unit === 'per_day' ? input.days : null, isBagUnit(rate.unit) ? input.totalBags : null, fee.feeBags, rate.id, fee.rateUsed,
-        settled.computedFeeAmount, settled.feeAmount, settled.feeOverrideReason, input.rentalRequestId, input.notes, rate.season ?? null, input.operatorName]
+        settled.computedFeeAmount, settled.feeAmount, settled.feeOverrideReason, input.rentalRequestId, input.notes, rate.season ?? null, input.operatorName, crop]
     );
     const row = (await client.query(`${serviceSelect} WHERE s.id = $1`, [id])).rows[0];
     await createAuditLog({ client, user: req.user, action: 'MACHINERY_SERVICE_UPDATED', module: 'Machinery', entityType: 'machinery_service', entityId: String(id), description: `Updated ${row.serviceType} service for ${row.clientName}`, oldValues: auditService(before), newValues: auditService(row), ...getRequestMeta(req) });
@@ -502,33 +513,35 @@ export async function deleteExpense(req, res) {
   return res.json({ success: true, message: 'Expense deleted.' });
 }
 
-// ----- Bags of palay from harvesting, and their sales -------------------------------------
-// Harvesting is paid in bags of palay, the hunos the office enters on the
-// service; the cooperative has them from the day of the harvest. A harvest
+// ----- Bags of palay and corn from harvesting, and their sales ----------------------------
+// Harvesting is paid in bags of the crop harvested (palay or corn), the hunos
+// the office enters on the service; the cooperative has them from the day of
+// the harvest. Each crop is its own stock: corn is never sold as palay. A harvest
 // recorded before that, with a value of one bag (bag_value), counts what was
 // paid of its peso fee divided by that value, and its balance is the bags
 // still to collect. The cooperative sells the bags later at the price of the
-// day, so every sale keeps its own price.
+// day: the office types the kilograms and the price the buyer paid.
 
 const BAG_STOCK_LOCK = 'acifac-machinery-bag-stock';
 const MAX_BAGS = 100000;
-const MAX_PRICE_PER_BAG = 100000;
+const MAX_KILOGRAMS = 10000000;
+const MAX_SALE_AMOUNT = 100000000;
 
 const bagSaleSelect = `
-  SELECT b.id, b.sale_date AS "saleDate", b.bags, b.price_per_bag AS "pricePerBag", b.amount, b.buyer, b.notes,
+  SELECT b.id, b.sale_date AS "saleDate", b.crop, b.bags, b.kilograms, b.price_per_bag AS "pricePerBag", b.amount, b.buyer, b.notes,
          u.username AS "recordedBy", b.created_at AS "createdAt", b.updated_at AS "updatedAt"
   FROM machinery_bag_sales b LEFT JOIN users u ON u.id = b.recorded_by`;
 
-// All time, in bags with 2 decimals (BigInt hundredths). excludeSaleId leaves
-// out the sale being edited.
-async function bagStock(db, excludeSaleId = null) {
+// The bags of one crop, all time, in bags with 2 decimals (BigInt hundredths).
+// excludeSaleId leaves out the sale being edited.
+async function bagStock(db, crop, excludeSaleId = null) {
   const row = (await db.query(
     `SELECT
        (${BAGS_RECEIVED_SQL}) AS received,
        (SELECT COALESCE(SUM(ROUND(s.balance / s.bag_value, 2)), 0) FROM machinery_services s
-         WHERE s.unit IN ('per_100_bags', 'bags_per_ha') AND s.bag_value > 0) AS "toCollect",
-       (SELECT COALESCE(SUM(b.bags), 0) FROM machinery_bag_sales b WHERE $1::int IS NULL OR b.id <> $1) AS sold`,
-    [excludeSaleId]
+         WHERE s.unit IN ('per_100_bags', 'bags_per_ha') AND s.bag_value > 0 AND s.crop = $1) AS "toCollect",
+       (SELECT COALESCE(SUM(b.bags), 0) FROM machinery_bag_sales b WHERE b.crop = $1 AND ($2::int IS NULL OR b.id <> $2)) AS sold`,
+    [crop, excludeSaleId]
   )).rows[0];
   const received = toScaled(row.received, 2, 'Bags received');
   const sold = toScaled(row.sold, 2, 'Bags sold');
@@ -537,6 +550,8 @@ async function bagStock(db, excludeSaleId = null) {
 
 const bagStockText = (stock) => Object.fromEntries(Object.entries(stock).map(([key, value]) => [key, fromScaled(value, 2)]));
 const bagsText = (scaled) => `${Number(fromScaled(scaled, 2)).toLocaleString('en-PH', { maximumFractionDigits: 2 })} bag${scaled === 100n ? '' : 's'}`;
+// What the bags hold: palay (rice) or corn.
+const cropGoods = (crop) => (crop === 'corn' ? 'corn' : 'palay');
 
 function readBagSaleInput(body) {
   const bagsInput = typeof body.bags === 'number' ? String(body.bags) : String(body.bags ?? '').trim();
@@ -549,12 +564,25 @@ function readBagSaleInput(body) {
   }
   if (bags === 0n) throw badRequest('Bags sold must be more than zero.');
   if (bags > BigInt(MAX_BAGS) * 100n) throw badRequest(`Bags sold cannot be more than ${MAX_BAGS.toLocaleString('en-PH')}.`);
-  const priceCents = parseMoneyInput(body.pricePerBag, { max: MAX_PRICE_PER_BAG });
-  if (priceCents === null) throw badRequest(`Price per bag must be an amount above zero, up to ₱${MAX_PRICE_PER_BAG.toLocaleString('en-PH')}, with at most 2 decimals.`);
+  const kilosInput = typeof body.kilograms === 'number' ? String(body.kilograms) : String(body.kilograms ?? '').trim();
+  if (!kilosInput) throw badRequest('Enter how many kilograms were sold.');
+  let kilograms;
+  try {
+    kilograms = toScaled(kilosInput, 2, 'Kilograms');
+  } catch (error) {
+    throw badRequest(error.message);
+  }
+  if (kilograms === 0n) throw badRequest('Kilograms must be more than zero.');
+  if (kilograms > BigInt(MAX_KILOGRAMS) * 100n) throw badRequest(`Kilograms cannot be more than ${MAX_KILOGRAMS.toLocaleString('en-PH')}.`);
+  const amountCents = parseMoneyInput(body.amount, { max: MAX_SALE_AMOUNT });
+  if (amountCents === null) throw badRequest(`Price must be an amount above zero, up to ₱${MAX_SALE_AMOUNT.toLocaleString('en-PH')}, with at most 2 decimals.`);
   return {
     saleDate: readDate(body.saleDate, 'sale date'),
+    // Sales recorded before corn was harvested are palay.
+    crop: readCrop(body.crop) || 'rice',
     bags,
-    pricePerBag: centsToString(priceCents),
+    kilograms: fromScaled(kilograms, 2),
+    amount: centsToString(amountCents),
     buyer: cleanString(body.buyer, 200),
     notes: cleanString(body.notes, 1000),
   };
@@ -562,17 +590,17 @@ function readBagSaleInput(body) {
 
 // A sale may not sell more bags than the cooperative holds. The lock keeps two
 // sales recorded at the same moment from both taking the last bags.
-async function assertBagsOnHand(db, bags, excludeSaleId = null) {
+async function assertBagsOnHand(db, crop, bags, excludeSaleId = null) {
   await db.query('SELECT pg_advisory_xact_lock(hashtext($1))', [BAG_STOCK_LOCK]);
-  const stock = await bagStock(db, excludeSaleId);
+  const stock = await bagStock(db, crop, excludeSaleId);
   if (bags > stock.onHand) {
     throw conflict(stock.onHand > 0n
-      ? `The cooperative has only ${bagsText(stock.onHand)} on hand, so ${bagsText(bags)} cannot be sold.`
-      : 'The cooperative has no bags on hand. Bags come from the hunos of the harvests recorded under Services.');
+      ? `The cooperative has only ${bagsText(stock.onHand)} of ${cropGoods(crop)} on hand, so ${bagsText(bags)} cannot be sold.`
+      : `The cooperative has no bags of ${cropGoods(crop)} on hand. Bags come from the hunos of the ${CROP_LABELS[crop]} harvests recorded under Services.`);
   }
 }
 
-const auditBagSale = (row) => ({ sale_date: row.saleDate, bags: row.bags, price_per_bag: row.pricePerBag, amount: row.amount, buyer: row.buyer, notes: row.notes });
+const auditBagSale = (row) => ({ sale_date: row.saleDate, crop: row.crop, bags: row.bags, kilograms: row.kilograms, price_per_bag: row.pricePerBag, amount: row.amount, buyer: row.buyer, notes: row.notes });
 
 export async function listBagSales(req, res) {
   const where = [];
@@ -585,37 +613,37 @@ export async function listBagSales(req, res) {
     params.push(cleanString(req.query.search, 100));
     where.push(`b.buyer ILIKE '%' || $${params.length} || '%'`);
   }
+  if (req.query.crop) {
+    params.push(readCrop(req.query.crop));
+    where.push(`b.crop = $${params.length}`);
+  }
   const filter = where.length ? `WHERE ${where.join(' AND ')}` : '';
-  const [rows, totals, stock, last] = await Promise.all([
+  const [rows, totals, ...stocks] = await Promise.all([
     query(`${bagSaleSelect} ${filter} ORDER BY b.sale_date DESC, b.id DESC LIMIT 1000`, params),
-    query(`SELECT COUNT(*)::int AS count, COALESCE(SUM(b.bags), 0) AS bags, COALESCE(SUM(b.amount), 0) AS amount FROM machinery_bag_sales b ${filter}`, params),
-    bagStock({ query }),
-    query('SELECT price_per_bag AS "pricePerBag", sale_date AS "saleDate" FROM machinery_bag_sales ORDER BY sale_date DESC, id DESC LIMIT 1'),
+    query(`SELECT COUNT(*)::int AS count, COALESCE(SUM(b.bags), 0) AS bags, COALESCE(SUM(b.kilograms), 0) AS kilograms, COALESCE(SUM(b.amount), 0) AS amount FROM machinery_bag_sales b ${filter}`, params),
+    ...CROPS.map((crop) => bagStock({ query }, crop)),
   ]);
-  const { count, bags, amount } = totals.rows[0];
-  const bagsScaled = toScaled(bags, 2, 'Bags');
-  // The average price of one bag over the sales listed (amount / bags, to centavos).
-  const averagePrice = bagsScaled > 0n ? centsToString(Number((BigInt(toCents(amount)) * 100n + bagsScaled / 2n) / bagsScaled)) : null;
+  const { count, bags, kilograms, amount } = totals.rows[0];
   return res.json({
     success: true,
     sales: rows.rows,
-    totals: { count, bags: fromScaled(bagsScaled, 2), amount: centsToString(toCents(amount)), averagePrice },
-    stock: bagStockText(stock),
-    lastSale: last.rows[0] ?? null,
+    totals: { count, bags: fromScaled(toScaled(bags, 2, 'Bags'), 2), kilograms: fromScaled(toScaled(kilograms, 2, 'Kilograms'), 2), amount: centsToString(toCents(amount)) },
+    // Each crop's bags: { rice: { received, toCollect, sold, onHand }, corn: { ... } }.
+    stock: Object.fromEntries(CROPS.map((crop, index) => [crop, bagStockText(stocks[index])])),
   });
 }
 
 export async function createBagSale(req, res) {
   const input = readBagSaleInput(req.body || {});
   const sale = await withTransaction(async (client) => {
-    await assertBagsOnHand(client, input.bags);
+    await assertBagsOnHand(client, input.crop, input.bags);
     const id = (await client.query(
-      `INSERT INTO machinery_bag_sales (sale_date, bags, price_per_bag, buyer, notes, recorded_by)
-       VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-      [input.saleDate, fromScaled(input.bags, 2), input.pricePerBag, input.buyer, input.notes, currentUserId(req)]
+      `INSERT INTO machinery_bag_sales (sale_date, bags, kilograms, amount, buyer, notes, recorded_by, crop)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
+      [input.saleDate, fromScaled(input.bags, 2), input.kilograms, input.amount, input.buyer, input.notes, currentUserId(req), input.crop]
     )).rows[0].id;
     const row = (await client.query(`${bagSaleSelect} WHERE b.id = $1`, [id])).rows[0];
-    await createAuditLog({ client, user: req.user, action: 'MACHINERY_BAG_SALE_RECORDED', module: 'Machinery', entityType: 'machinery_bag_sale', entityId: String(id), description: `Sold ${bagsText(input.bags)} of palay${input.buyer ? ` to ${input.buyer}` : ''} at ₱${Number(row.pricePerBag).toLocaleString('en-PH', { minimumFractionDigits: 2 })} a bag`, newValues: auditBagSale(row), ...getRequestMeta(req) });
+    await createAuditLog({ client, user: req.user, action: 'MACHINERY_BAG_SALE_RECORDED', module: 'Machinery', entityType: 'machinery_bag_sale', entityId: String(id), description: `Sold ${bagsText(input.bags)} (${Number(input.kilograms).toLocaleString('en-PH', { maximumFractionDigits: 2 })} kg) of ${cropGoods(input.crop)}${input.buyer ? ` to ${input.buyer}` : ''} for ₱${Number(input.amount).toLocaleString('en-PH', { minimumFractionDigits: 2 })}`, newValues: auditBagSale(row), ...getRequestMeta(req) });
     return row;
   });
   return res.status(201).json({ success: true, sale });
@@ -627,13 +655,13 @@ export async function updateBagSale(req, res) {
   const sale = await withTransaction(async (client) => {
     const before = (await client.query(`${bagSaleSelect} WHERE b.id = $1 FOR UPDATE OF b`, [id])).rows[0];
     if (!before) throw notFound('Bag sale not found.');
-    await assertBagsOnHand(client, input.bags, id);
+    await assertBagsOnHand(client, input.crop, input.bags, id);
     await client.query(
-      'UPDATE machinery_bag_sales SET sale_date = $2, bags = $3, price_per_bag = $4, buyer = $5, notes = $6, updated_at = NOW() WHERE id = $1',
-      [id, input.saleDate, fromScaled(input.bags, 2), input.pricePerBag, input.buyer, input.notes]
+      'UPDATE machinery_bag_sales SET sale_date = $2, bags = $3, kilograms = $4, amount = $5, price_per_bag = NULL, buyer = $6, notes = $7, crop = $8, updated_at = NOW() WHERE id = $1',
+      [id, input.saleDate, fromScaled(input.bags, 2), input.kilograms, input.amount, input.buyer, input.notes, input.crop]
     );
     const row = (await client.query(`${bagSaleSelect} WHERE b.id = $1`, [id])).rows[0];
-    await createAuditLog({ client, user: req.user, action: 'MACHINERY_BAG_SALE_UPDATED', module: 'Machinery', entityType: 'machinery_bag_sale', entityId: String(id), description: `Updated the sale of ${bagsText(input.bags)} of palay${input.buyer ? ` to ${input.buyer}` : ''}`, oldValues: auditBagSale(before), newValues: auditBagSale(row), ...getRequestMeta(req) });
+    await createAuditLog({ client, user: req.user, action: 'MACHINERY_BAG_SALE_UPDATED', module: 'Machinery', entityType: 'machinery_bag_sale', entityId: String(id), description: `Updated the sale of ${bagsText(input.bags)} of ${cropGoods(input.crop)}${input.buyer ? ` to ${input.buyer}` : ''}`, oldValues: auditBagSale(before), newValues: auditBagSale(row), ...getRequestMeta(req) });
     return row;
   });
   return res.json({ success: true, sale });
@@ -645,14 +673,14 @@ export async function deleteBagSale(req, res) {
     const before = (await client.query(`${bagSaleSelect} WHERE b.id = $1 FOR UPDATE OF b`, [id])).rows[0];
     if (!before) throw notFound('Bag sale not found.');
     await client.query('DELETE FROM machinery_bag_sales WHERE id = $1', [id]);
-    await createAuditLog({ client, user: req.user, action: 'MACHINERY_BAG_SALE_DELETED', module: 'Machinery', entityType: 'machinery_bag_sale', entityId: String(id), description: `Deleted the sale of ${bagsText(toScaled(before.bags, 2, 'Bags'))} of palay of ${formatDateOnly(before.saleDate)}`, oldValues: auditBagSale(before), ...getRequestMeta(req) });
+    await createAuditLog({ client, user: req.user, action: 'MACHINERY_BAG_SALE_DELETED', module: 'Machinery', entityType: 'machinery_bag_sale', entityId: String(id), description: `Deleted the sale of ${bagsText(toScaled(before.bags, 2, 'Bags'))} of ${cropGoods(before.crop)} of ${formatDateOnly(before.saleDate)}`, oldValues: auditBagSale(before), ...getRequestMeta(req) });
   });
   return res.json({ success: true, message: 'Bag sale deleted.' });
 }
 
 // ----- Rates ---------------------------------------------------------------------------------
 
-const auditRate = (row) => ({ machinery_id: row.machineryId, service_type: row.serviceType, unit: row.unit, season: row.season ?? null, member_rate: row.memberRate, non_member_rate: row.nonMemberRate, effective_from: row.effectiveFrom, effective_to: row.effectiveTo });
+const auditRate = (row) => ({ machinery_id: row.machineryId, service_type: row.serviceType, unit: row.unit, season: row.season ?? null, crop: row.crop ?? null, member_rate: row.memberRate, non_member_rate: row.nonMemberRate, effective_from: row.effectiveFrom, effective_to: row.effectiveTo });
 
 function readRateAmounts(body, partial = false) {
   const values = {};
@@ -661,23 +689,26 @@ function readRateAmounts(body, partial = false) {
   return values;
 }
 
-// A dry-season and a wet-season rate may run side by side; an all-year rate
-// may not run beside either (the database trigger checks the same).
-async function assertNoRateOverlap(db, machineryId, serviceType, from, to, excludeId = null, season = null) {
+// A dry-season and a wet-season rate may run side by side, and so may a rice
+// and a corn rate; an all-year rate may not run beside either season's (the
+// database trigger checks the same).
+async function assertNoRateOverlap(db, machineryId, serviceType, from, to, excludeId = null, season = null, crop = null) {
   const clash = (await db.query(
     `${rateSelect} WHERE machinery_id = $1 AND lower(service_type) = lower($2) AND ($5::int IS NULL OR id <> $5)
        AND (season IS NULL OR $6::varchar IS NULL OR season = $6)
+       AND (crop IS NULL OR $7::varchar IS NULL OR crop = $7)
        AND daterange(effective_from, effective_to, '[]') && daterange($3::date, $4::date, '[]') LIMIT 1`,
-    [machineryId, serviceType, from, to, excludeId, season]
+    [machineryId, serviceType, from, to, excludeId, season, crop]
   )).rows[0];
   if (clash) {
-    throw conflict(`This overlaps the ${clash.serviceType}${clash.season ? ` (${SEASON_LABELS[clash.season]})` : ''} rate from ${formatDateOnly(clash.effectiveFrom)}${clash.effectiveTo ? ` to ${formatDateOnly(clash.effectiveTo)}` : ' onwards'}.`);
+    const about = [clash.crop && CROP_LABELS[clash.crop], clash.season && SEASON_LABELS[clash.season]].filter(Boolean).join(', ');
+    throw conflict(`This overlaps the ${clash.serviceType}${about ? ` (${about})` : ''} rate from ${formatDateOnly(clash.effectiveFrom)}${clash.effectiveTo ? ` to ${formatDateOnly(clash.effectiveTo)}` : ' onwards'}.`);
   }
 }
 
 export async function listRates(req, res) {
   const machineryId = cleanString(req.params.id, 20);
-  const rates = (await query(`${rateSelect} WHERE machinery_id = $1 ORDER BY lower(service_type), effective_from`, [machineryId])).rows;
+  const rates = (await query(`${rateSelect} WHERE machinery_id = $1 ORDER BY lower(service_type), crop NULLS FIRST, effective_from`, [machineryId])).rows;
   return res.json({ success: true, rates });
 }
 
@@ -690,6 +721,8 @@ export async function createRate(req, res) {
   if (!serviceType) throw badRequest('Enter the service type, e.g. Rotavator or Harvesting.');
   if (!SERVICE_UNITS.includes(body.unit)) throw badRequest('Unit must be per hectare, per 100 bags, bags per hectare or per day.');
   const season = readSeason(body.season);
+  // Harvesting (paid in bags) is for rice or corn, each with its own rates; other work has no crop.
+  const crop = isBagUnit(body.unit) ? readCrop(body.crop) || 'rice' : null;
   const effectiveFrom = readDate(body.effectiveFrom, 'start date', { notFuture: false });
   const effectiveTo = body.effectiveTo ? readDate(body.effectiveTo, 'end date', { notFuture: false }) : null;
   if (effectiveTo && effectiveTo < effectiveFrom) throw badRequest('The end date cannot be before the start date.');
@@ -698,26 +731,26 @@ export async function createRate(req, res) {
     const machine = await assertMachine(client, machineryId);
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`acifac-machinery-rate:${machine.id}:${serviceType.toLowerCase()}`]);
     const sameType = (await client.query(`${rateSelect} WHERE machinery_id = $1 AND lower(service_type) = lower($2) ORDER BY effective_from`, [machine.id, serviceType])).rows;
-    // One unit per service and season (the dry and the wet season may differ).
+    // One unit per service and season (the dry and the wet season may differ), whatever the crop.
     const sameSeason = sameType.filter((row) => (row.season ?? null) === season);
     if (sameSeason.length && sameSeason[0].unit !== body.unit) throw badRequest(`${sameSeason[0].serviceType}${season ? ` in the ${SEASON_LABELS[season]}` : ''} on this machine is charged ${sameSeason[0].unit.replace(/_/g, ' ')}; use the same unit.`);
-    // A new rate ends the open rate it follows: the same season's, or the all-year one when seasons begin.
-    const open = sameType.find((row) => !row.effectiveTo && row.effectiveFrom < effectiveFrom && (!row.season || row.season === season));
+    // A new rate ends the open rate it follows: the same crop's and season's, or the all-year one when seasons begin.
+    const open = sameType.find((row) => !row.effectiveTo && row.effectiveFrom < effectiveFrom && (!row.season || row.season === season) && (row.crop ?? null) === crop);
     if (open && !effectiveTo && body.closePrevious !== false) {
       const endDate = new Date(`${effectiveFrom}T00:00:00Z`);
       endDate.setUTCDate(endDate.getUTCDate() - 1);
       const closedTo = endDate.toISOString().slice(0, 10);
       await client.query('UPDATE machinery_service_rates SET effective_to = $2 WHERE id = $1', [open.id, closedTo]);
-      await createAuditLog({ client, user: req.user, action: 'MACHINERY_RATE_UPDATED', module: 'Machinery', entityType: 'machinery_service_rate', entityId: String(open.id), description: `Ended the ${open.serviceType} rate for ${machine.name} on ${closedTo}`, oldValues: { effective_to: null }, newValues: { effective_to: closedTo }, ...getRequestMeta(req) });
+      await createAuditLog({ client, user: req.user, action: 'MACHINERY_RATE_UPDATED', module: 'Machinery', entityType: 'machinery_service_rate', entityId: String(open.id), description: `Ended the ${open.serviceType}${open.crop ? ` (${open.crop})` : ''} rate for ${machine.name} on ${closedTo}`, oldValues: { effective_to: null }, newValues: { effective_to: closedTo }, ...getRequestMeta(req) });
     }
-    await assertNoRateOverlap(client, machine.id, serviceType, effectiveFrom, effectiveTo, null, season);
+    await assertNoRateOverlap(client, machine.id, serviceType, effectiveFrom, effectiveTo, null, season, crop);
     const id = (await client.query(
-      `INSERT INTO machinery_service_rates (machinery_id, service_type, unit, member_rate, non_member_rate, effective_from, effective_to, created_by, season)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
-      [machine.id, sameType[0]?.serviceType || serviceType, body.unit, amounts.memberRate, amounts.nonMemberRate, effectiveFrom, effectiveTo, currentUserId(req), season]
+      `INSERT INTO machinery_service_rates (machinery_id, service_type, unit, member_rate, non_member_rate, effective_from, effective_to, created_by, season, crop)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
+      [machine.id, sameType[0]?.serviceType || serviceType, body.unit, amounts.memberRate, amounts.nonMemberRate, effectiveFrom, effectiveTo, currentUserId(req), season, crop]
     )).rows[0].id;
     const row = (await client.query(`${rateSelect} WHERE id = $1`, [id])).rows[0];
-    await createAuditLog({ client, user: req.user, action: 'MACHINERY_RATE_ADDED', module: 'Machinery', entityType: 'machinery_service_rate', entityId: String(id), description: `Added ${row.serviceType}${season ? ` (${SEASON_LABELS[season]})` : ''} rate for ${machine.name} from ${effectiveFrom}`, newValues: auditRate(row), ...getRequestMeta(req) });
+    await createAuditLog({ client, user: req.user, action: 'MACHINERY_RATE_ADDED', module: 'Machinery', entityType: 'machinery_service_rate', entityId: String(id), description: `Added ${row.serviceType}${crop || season ? ` (${[crop && CROP_LABELS[crop], season && SEASON_LABELS[season]].filter(Boolean).join(', ')})` : ''} rate for ${machine.name} from ${effectiveFrom}`, newValues: auditRate(row), ...getRequestMeta(req) });
     return row;
   });
   return res.status(201).json({ success: true, rate });
@@ -735,7 +768,7 @@ export async function updateRate(req, res) {
     const effectiveFrom = body.effectiveFrom !== undefined ? readDate(body.effectiveFrom, 'start date', { notFuture: false }) : before.effectiveFrom;
     const effectiveTo = body.effectiveTo !== undefined ? (body.effectiveTo ? readDate(body.effectiveTo, 'end date', { notFuture: false }) : null) : before.effectiveTo;
     if (effectiveTo && effectiveTo < effectiveFrom) throw badRequest('The end date cannot be before the start date.');
-    await assertNoRateOverlap(client, before.machineryId, before.serviceType, effectiveFrom, effectiveTo, id, before.season ?? null);
+    await assertNoRateOverlap(client, before.machineryId, before.serviceType, effectiveFrom, effectiveTo, id, before.season ?? null, before.crop ?? null);
     await client.query(
       'UPDATE machinery_service_rates SET member_rate = $2, non_member_rate = $3, effective_from = $4, effective_to = $5 WHERE id = $1',
       [id, amounts.memberRate ?? before.memberRate, amounts.nonMemberRate ?? before.nonMemberRate, effectiveFrom, effectiveTo]
@@ -830,7 +863,7 @@ export async function philmechReport(req, res) {
            FROM machinery WHERE $1::varchar IS NULL OR id = $1 OR parent_machinery_id = $1 ORDER BY id`, [machineryId]),
     query(`SELECT s.id, s.machinery_id AS "machineryId", ${owner('s')} AS "reportMachineId", s.service_type AS "serviceType", s.service_date AS "serviceDate",
                   s.client_category AS "clientCategory", s.member_id AS "memberId", s.client_name AS "clientName", s.client_address AS "clientAddress",
-                  s.unit, s.area_ha AS "areaHa", s.total_bags AS "totalBags", s.fee_bags AS "feeBags", s.rate_used AS "rateUsed",
+                  s.unit, s.crop, s.area_ha AS "areaHa", s.total_bags AS "totalBags", s.fee_bags AS "feeBags", s.rate_used AS "rateUsed",
                   s.computed_fee_amount AS "computedFeeAmount", s.fee_amount AS "feeAmount", s.fee_override_reason AS "feeOverrideReason",
                   s.amount_paid AS "amountPaid", s.balance, s.payment_status AS "paymentStatus",
                   (SELECT COUNT(*)::int FROM machinery_service_payments p WHERE p.service_id = s.id) AS "paymentCount"
@@ -842,10 +875,10 @@ export async function philmechReport(req, res) {
     query(`SELECT b.machinery_id AS "machineryId", ${owner('b')} AS "reportMachineId", b.beginning_cash AS "beginningCash", b.other_income AS "otherIncome"
            FROM machinery_period_balances b JOIN machinery b_m ON b_m.id = b.machinery_id
            WHERE b.cropping_period = $1 AND b.year = $2 AND ${machineFilter('b', 3)}`, params),
-    query(`SELECT ${owner('r')} AS "reportMachineId", r.service_type AS "serviceType", r.unit, r.season, r.member_rate AS "memberRate", r.non_member_rate AS "nonMemberRate",
+    query(`SELECT ${owner('r')} AS "reportMachineId", r.service_type AS "serviceType", r.unit, r.season, r.crop, r.member_rate AS "memberRate", r.non_member_rate AS "nonMemberRate",
                   r.effective_from AS "effectiveFrom", r.effective_to AS "effectiveTo"
            FROM machinery_service_rates r JOIN machinery r_m ON r_m.id = r.machinery_id
-           WHERE $1::varchar IS NULL OR ${owner('r')} = $1 ORDER BY lower(r.service_type), r.effective_from`, [machineryId]),
+           WHERE $1::varchar IS NULL OR ${owner('r')} = $1 ORDER BY lower(r.service_type), r.crop NULLS FIRST, r.effective_from`, [machineryId]),
     query(`SELECT ${owner('s')} AS "reportMachineId", s.client_category AS category, SUM(s.area_ha) AS area
            FROM machinery_services s JOIN machinery s_m ON s_m.id = s.machinery_id
            WHERE s.cropping_period = $1 AND s.year = $2 AND ${machineFilter('s', 3)} GROUP BY 1, 2`, params),

@@ -299,16 +299,17 @@ async function seedBagSales(ctx, services) {
       const bags = Math.floor(whole * part);
       const saleDate = addDays(lastDay, after);
       if (bags < 1 || saleDate > today) return;
-      // PHP 850 to 1,050 a bag of 50 kg, by the market.
-      sales.push({ saleDate, bags: String(bags), price: String(850 + ((n * 3 + lot * 5) % 5) * 50), buyer: BAG_BUYERS[(n + lot) % BAG_BUYERS.length] });
+      // About 50 kg a bag, PHP 17 to 21 a kilo by the market; the office types the price.
+      const kilograms = bags * (48 + ((n + lot) % 5));
+      sales.push({ saleDate, bags: String(bags), kilograms: String(kilograms), amount: String(kilograms * (17 + ((n * 3 + lot * 5) % 5))), buyer: BAG_BUYERS[(n + lot) % BAG_BUYERS.length] });
     });
   });
   if (!sales.length) return;
   await client.query(
-    `INSERT INTO machinery_bag_sales (sale_date, bags, price_per_bag, buyer, notes, recorded_by, created_at, updated_at)
-     SELECT r.day, r.bags, r.price, r.buyer, 'Palay from the hunos of harvests', $5, ${stampSql('r.day', '14:00')}, ${stampSql('r.day', '14:00')}
-     FROM unnest($1::date[], $2::numeric[], $3::numeric[], $4::text[]) AS r(day, bags, price, buyer)`,
-    [sales.map((s) => s.saleDate), sales.map((s) => s.bags), sales.map((s) => s.price), sales.map((s) => s.buyer), ctx.admin.id]
+    `INSERT INTO machinery_bag_sales (sale_date, bags, kilograms, amount, buyer, notes, recorded_by, created_at, updated_at)
+     SELECT r.day, r.bags, r.kilograms, r.amount, r.buyer, 'Palay from the hunos of harvests', $6, ${stampSql('r.day', '14:00')}, ${stampSql('r.day', '14:00')}
+     FROM unnest($1::date[], $2::numeric[], $3::numeric[], $4::numeric[], $5::text[]) AS r(day, bags, kilograms, amount, buyer)`,
+    [sales.map((s) => s.saleDate), sales.map((s) => s.bags), sales.map((s) => s.kilograms), sales.map((s) => s.amount), sales.map((s) => s.buyer), ctx.admin.id]
   );
   ctx.count('bag sales', sales.length);
 }

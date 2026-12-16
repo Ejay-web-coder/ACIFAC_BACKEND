@@ -1163,9 +1163,9 @@ test('machinery services: dated rates, fees, payments, expenses and the PhilMech
   }
 });
 
-test('machinery bag sales: bags from the hunos of harvests, sold at the price of the day', { skip }, async () => {
+test('machinery bag sales: bags from the hunos of harvests, sold by the kilo at a price typed in', { skip }, async () => {
   assert.equal((await member.get('/api/machinery/bag-sales')).status, 403);
-  const start = (await admin.get('/api/machinery/bag-sales')).data.stock;
+  const start = (await admin.get('/api/machinery/bag-sales')).data.stock.rice;
   const bags = (value) => Number(value);
 
   // 200 bags harvested with a hunos of 10 bags: the cooperative has the 10 bags from the harvest.
@@ -1176,54 +1176,55 @@ test('machinery bag sales: bags from the hunos of harvests, sold at the price of
   const harvest = await admin.post('/api/machinery/services', harvestInput);
   assert.equal(harvest.status, 201, JSON.stringify(harvest.data));
   assert.deepEqual([harvest.data.service.feeBags, harvest.data.service.feeAmount], ['10.00', '0.00']);
-  let stock = (await admin.get('/api/machinery/bag-sales')).data.stock;
+  let stock = (await admin.get('/api/machinery/bag-sales')).data.stock.rice;
   assert.equal(bags(stock.received), bags(start.received) + 10, 'the hunos is bags received');
   assert.equal(bags(stock.toCollect), bags(start.toCollect), 'nothing to collect: the hunos is taken at the harvest');
   assert.equal(bags(stock.onHand), bags(start.onHand) + 10);
 
-  // Every sale has its own price per bag; amount = bags x price.
-  const tooMany = await admin.post('/api/machinery/bag-sales', { saleDate: '2026-06-01', bags: (bags(stock.onHand) + 1).toFixed(2), pricePerBag: '950' });
+  // Every sale records its bags, kilograms and the price typed in; nothing is multiplied.
+  const tooMany = await admin.post('/api/machinery/bag-sales', { saleDate: '2026-06-01', bags: (bags(stock.onHand) + 1).toFixed(2), kilograms: '500', amount: '9000' });
   assert.equal(tooMany.status, 409, 'no more bags can be sold than the cooperative holds');
   assert.match(tooMany.data.message, /on hand/);
-  const first = await admin.post('/api/machinery/bag-sales', { saleDate: '2026-06-01', bags: '4', pricePerBag: '950', buyer: 'Mindoro Rice Mill' });
+  const first = await admin.post('/api/machinery/bag-sales', { saleDate: '2026-06-01', bags: '4', kilograms: '205.5', amount: '3800', buyer: 'Mindoro Rice Mill' });
   assert.equal(first.status, 201, JSON.stringify(first.data));
-  assert.deepEqual([first.data.sale.bags, first.data.sale.pricePerBag, first.data.sale.amount, first.data.sale.buyer], ['4.00', '950.00', '3800.00', 'Mindoro Rice Mill']);
-  const second = await admin.post('/api/machinery/bag-sales', { saleDate: '2026-06-15', bags: '2.5', pricePerBag: '1020.50' });
+  assert.deepEqual([first.data.sale.bags, first.data.sale.kilograms, first.data.sale.pricePerBag, first.data.sale.amount, first.data.sale.buyer], ['4.00', '205.50', null, '3800.00', 'Mindoro Rice Mill']);
+  const second = await admin.post('/api/machinery/bag-sales', { saleDate: '2026-06-15', bags: '2.5', kilograms: '120', amount: '2551.25' });
   assert.equal(second.status, 201, JSON.stringify(second.data));
-  assert.equal(second.data.sale.amount, '2551.25', 'the price changed for this sale');
+  assert.equal(second.data.sale.amount, '2551.25', 'the price is the one typed in');
 
-  for (const wrong of [{ bags: '0', pricePerBag: '900' }, { bags: '', pricePerBag: '900' }, { bags: '1', pricePerBag: '' }, { bags: '1', pricePerBag: '0' }, { bags: '1.234', pricePerBag: '900' }]) {
+  for (const wrong of [{ bags: '0', kilograms: '50', amount: '900' }, { bags: '', kilograms: '50', amount: '900' }, { bags: '1', kilograms: '50', amount: '' }, { bags: '1', kilograms: '50', amount: '0' },
+    { bags: '1.234', kilograms: '50', amount: '900' }, { bags: '1', kilograms: '', amount: '900' }, { bags: '1', kilograms: '0', amount: '900' }, { bags: '1', kilograms: '50.123', amount: '900' }]) {
     assert.equal((await admin.post('/api/machinery/bag-sales', { saleDate: '2026-06-01', ...wrong })).status, 400, JSON.stringify(wrong));
   }
-  assert.equal((await admin.post('/api/machinery/bag-sales', { saleDate: '2099-01-01', bags: '1', pricePerBag: '900' })).status, 400, 'a sale cannot be dated in the future');
+  assert.equal((await admin.post('/api/machinery/bag-sales', { saleDate: '2099-01-01', bags: '1', kilograms: '50', amount: '900' })).status, 400, 'a sale cannot be dated in the future');
 
   let list = (await admin.get('/api/machinery/bag-sales?year=2026')).data;
   assert.deepEqual(list.sales.slice(0, 2).map((sale) => sale.id), [second.data.sale.id, first.data.sale.id], 'newest sale first');
-  assert.deepEqual(list.lastSale, { pricePerBag: '1020.50', saleDate: '2026-06-15' }, 'the last price is offered for the next sale');
-  stock = list.stock;
+  stock = list.stock.rice;
   assert.equal(bags(stock.sold), bags(start.sold) + 6.5);
   assert.equal(bags(stock.onHand), bags(start.onHand) + 3.5, 'received - sold');
   assert.equal((await admin.get('/api/machinery/bag-sales?year=2025')).data.sales.length, 0);
   const totals = (await admin.get('/api/machinery/bag-sales?year=2026&search=rice mill')).data.totals;
-  assert.deepEqual(totals, { count: 1, bags: '4.00', amount: '3800.00', averagePrice: '950.00' });
+  assert.deepEqual(totals, { count: 1, bags: '4.00', kilograms: '205.50', amount: '3800.00' });
 
   // An edit is checked against the bags on hand without the sale being edited.
-  const tooBig = await admin.patch(`/api/machinery/bag-sales/${first.data.sale.id}`, { saleDate: '2026-06-01', bags: (bags(stock.onHand) + 4.01).toFixed(2), pricePerBag: '950' });
+  const tooBig = await admin.patch(`/api/machinery/bag-sales/${first.data.sale.id}`, { saleDate: '2026-06-01', bags: (bags(stock.onHand) + 4.01).toFixed(2), kilograms: '500', amount: '9000' });
   assert.equal(tooBig.status, 409);
-  const edited = await admin.patch(`/api/machinery/bag-sales/${first.data.sale.id}`, { saleDate: '2026-06-01', bags: (bags(stock.onHand) + 4).toFixed(2), pricePerBag: '1000', buyer: 'Mindoro Rice Mill' });
+  const edited = await admin.patch(`/api/machinery/bag-sales/${first.data.sale.id}`, { saleDate: '2026-06-01', bags: (bags(stock.onHand) + 4).toFixed(2), kilograms: '380', amount: '7000', buyer: 'Mindoro Rice Mill' });
   assert.equal(edited.status, 200, JSON.stringify(edited.data));
-  assert.equal(bags((await admin.get('/api/machinery/bag-sales')).data.stock.onHand), 0, 'every bag on hand sold');
+  assert.deepEqual([edited.data.sale.kilograms, edited.data.sale.amount], ['380.00', '7000.00']);
+  assert.equal(bags((await admin.get('/api/machinery/bag-sales')).data.stock.rice.onHand), 0, 'every bag on hand sold');
 
   // Correcting the hunos to 20 bags brings in the other 10 bags.
   const corrected = await admin.patch(`/api/machinery/services/${harvest.data.service.id}`, { ...harvestInput, feeBags: '20' });
   assert.equal(corrected.status, 200, JSON.stringify(corrected.data));
-  stock = (await admin.get('/api/machinery/bag-sales')).data.stock;
+  stock = (await admin.get('/api/machinery/bag-sales')).data.stock.rice;
   assert.equal(bags(stock.onHand), 10);
   assert.equal(bags(stock.toCollect), bags(start.toCollect));
 
   assert.equal((await admin.request('DELETE', `/api/machinery/bag-sales/${second.data.sale.id}`)).status, 200);
   assert.equal((await admin.request('DELETE', `/api/machinery/bag-sales/${second.data.sale.id}`)).status, 404);
-  assert.equal(bags((await admin.get('/api/machinery/bag-sales')).data.stock.onHand), 12.5);
+  assert.equal(bags((await admin.get('/api/machinery/bag-sales')).data.stock.rice.onHand), 12.5);
 
   // A harvest recorded before the hunos was typed in (with a value of one bag)
   // counts what was paid of its peso fee, in bags; saved again, its peso
@@ -1231,7 +1232,7 @@ test('machinery bag sales: bags from the hunos of harvests, sold at the price of
   const id = harvest.data.service.id;
   await pool.query('UPDATE machinery_services SET bag_value = 900, fee_amount = 18000 WHERE id = $1', [id]);
   await pool.query(`INSERT INTO machinery_service_payments (service_id, amount, payment_date) VALUES ($1, 9000, '2026-06-20')`, [id]);
-  stock = (await admin.get('/api/machinery/bag-sales')).data.stock;
+  stock = (await admin.get('/api/machinery/bag-sales')).data.stock.rice;
   assert.equal(bags(stock.received), bags(start.received) + 10, 'PHP 9,000 paid / PHP 900 a bag');
   assert.equal(bags(stock.toCollect), bags(start.toCollect) + 10, 'PHP 9,000 still owed / PHP 900 a bag');
   const resaved = await admin.patch(`/api/machinery/services/${id}`, { ...harvestInput, feeBags: '20' });
@@ -1239,9 +1240,50 @@ test('machinery bag sales: bags from the hunos of harvests, sold at the price of
   assert.match(resaved.data.message, /paid in hunos \(bags\), so void those payments first/);
   await pool.query('DELETE FROM machinery_service_payments WHERE service_id = $1', [id]);
   assert.equal((await admin.patch(`/api/machinery/services/${id}`, { ...harvestInput, feeBags: '20' })).data.service.bagValue, null, 'saved again: paid in hunos');
-  assert.equal(bags((await admin.get('/api/machinery/bag-sales')).data.stock.onHand), 12.5);
+  assert.equal(bags((await admin.get('/api/machinery/bag-sales')).data.stock.rice.onHand), 12.5);
   const audited = (await pool.query(`SELECT action FROM audit_logs WHERE entity_type = 'machinery_bag_sale' ORDER BY id`)).rows.map((row) => row.action);
   assert.deepEqual([...new Set(audited)], ['MACHINERY_BAG_SALE_RECORDED', 'MACHINERY_BAG_SALE_UPDATED', 'MACHINERY_BAG_SALE_DELETED']);
+
+  // Corn: its own rates, its own hunos and its own stock; corn is never sold as palay.
+  const cornStart = (await admin.get('/api/machinery/bag-sales')).data.stock.corn;
+  const riceBefore = (await admin.get('/api/machinery/bag-sales')).data.stock.rice;
+  const noCornRate = await admin.post('/api/machinery/services', { ...harvestInput, crop: 'corn', feeBags: '6' });
+  assert.equal(noCornRate.status, 400, 'a corn harvest needs a corn rate');
+  assert.match(noCornRate.data.message, /for corn/);
+  assert.equal((await admin.post('/api/machinery/services', { ...harvestInput, crop: 'wheat', feeBags: '6' })).status, 400);
+  const ratesBefore = (await admin.get('/api/machinery/HK-02/rates')).data.rates;
+  assert.ok(ratesBefore.length > 0 && ratesBefore.filter((rate) => ['per_100_bags', 'bags_per_ha'].includes(rate.unit)).every((rate) => rate.crop === 'rice'), 'harvesting rates recorded before are rice');
+  const cornRate = await admin.post('/api/machinery/HK-02/rates', { serviceType: 'Harvesting', unit: 'per_100_bags', season: 'dry', crop: 'corn', memberRate: '7', nonMemberRate: '8', effectiveFrom: '2026-01-01' });
+  assert.equal(cornRate.status, 201, `a corn rate runs beside the rice rate: ${JSON.stringify(cornRate.data)}`);
+  assert.equal(cornRate.data.rate.crop, 'corn');
+  const riceAfter = (await admin.get('/api/machinery/HK-02/rates')).data.rates.filter((rate) => rate.crop !== 'corn');
+  assert.deepEqual(riceAfter.map((rate) => [rate.id, rate.effectiveTo]), ratesBefore.map((rate) => [rate.id, rate.effectiveTo]), 'a corn rate does not end the rice rate');
+  const cornAgain = await admin.post('/api/machinery/HK-02/rates', { serviceType: 'Harvesting', unit: 'per_100_bags', season: 'dry', crop: 'corn', memberRate: '7', nonMemberRate: '8', effectiveFrom: '2026-01-01', effectiveTo: '2026-03-01' });
+  assert.equal(cornAgain.status, 409, 'two corn rates still cannot overlap');
+  const cornHarvest = await admin.post('/api/machinery/services', { ...harvestInput, crop: 'corn', feeBags: '6' });
+  assert.equal(cornHarvest.status, 201, JSON.stringify(cornHarvest.data));
+  assert.deepEqual([cornHarvest.data.service.crop, cornHarvest.data.service.rateUsed, cornHarvest.data.service.feeBags], ['corn', '7.00', '6.00']);
+  assert.equal(harvest.data.service.crop, 'rice', 'a harvest without a crop is rice');
+  const afterCorn = (await admin.get('/api/machinery/bag-sales')).data.stock;
+  assert.equal(bags(afterCorn.corn.received), bags(cornStart.received) + 6);
+  assert.equal(bags(afterCorn.rice.onHand), bags(riceBefore.onHand), 'corn hunos is not palay');
+  const cornTooMany = await admin.post('/api/machinery/bag-sales', { crop: 'corn', saleDate: '2026-06-01', bags: (bags(afterCorn.corn.onHand) + 1).toFixed(2), kilograms: '400', amount: '5000' });
+  assert.equal(cornTooMany.status, 409);
+  assert.match(cornTooMany.data.message, /corn/);
+  const cornSale = await admin.post('/api/machinery/bag-sales', { crop: 'corn', saleDate: '2026-06-01', bags: '6', kilograms: '300', amount: '4200' });
+  assert.equal(cornSale.status, 201, JSON.stringify(cornSale.data));
+  assert.equal(cornSale.data.sale.crop, 'corn');
+  const afterSale = (await admin.get('/api/machinery/bag-sales')).data.stock;
+  assert.equal(bags(afterSale.corn.onHand), bags(cornStart.onHand));
+  assert.equal(bags(afterSale.rice.onHand), bags(riceBefore.onHand), 'a corn sale leaves the palay');
+  assert.deepEqual((await admin.get('/api/machinery/bag-sales?crop=corn')).data.sales.map((sale) => sale.id), [cornSale.data.sale.id]);
+  // Moving the corn harvest to rice: its bags become palay and the corn sold is more than the corn received.
+  const asRice = await admin.patch(`/api/machinery/services/${cornHarvest.data.service.id}`, { ...harvestInput, crop: 'rice', feeBags: '6' });
+  assert.deepEqual([asRice.status, asRice.data.service.crop], [200, 'rice']);
+  assert.equal(bags((await admin.get('/api/machinery/bag-sales')).data.stock.corn.onHand), bags(cornStart.onHand) - 6);
+  assert.equal((await admin.request('DELETE', `/api/machinery/bag-sales/${cornSale.data.sale.id}`)).status, 200);
+  assert.equal((await admin.request('DELETE', `/api/machinery/services/${cornHarvest.data.service.id}`)).status, 200);
+  assert.equal((await admin.request('DELETE', `/api/machinery/rates/${cornRate.data.rate.id}`)).status, 200);
 });
 
 test('machinery: the PhilMech report form is saved per cropping', { skip }, async () => {
@@ -4860,14 +4902,14 @@ test('harvester: booked a week ahead, members first; dry and wet season shares',
   assert.equal((await quote({ clientCategory: 'member', areaHa: '2', season: 'summer' })).status, 400);
 
   // A wet-season harvest is paid in hunos like any other: the bags count in the stock.
-  const before = (await admin.get('/api/machinery/bag-sales')).data.stock;
+  const before = (await admin.get('/api/machinery/bag-sales')).data.stock.rice;
   const recorded = await admin.post('/api/machinery/services', {
     machineryId: 'HK-01', serviceType: 'Harvesting', serviceDate: today, season: 'wet', croppingPeriod: '2nd', year: Number(today.slice(0, 4)),
     clientCategory: 'member', memberDatabaseId: farmer, areaHa: '1', totalBags: '90', feeBags: '4',
   });
   assert.equal(recorded.status, 201, JSON.stringify(recorded.data));
   assert.deepEqual([recorded.data.service.unit, recorded.data.service.season, recorded.data.service.feeBags, recorded.data.service.feeAmount, recorded.data.service.totalBags], ['bags_per_ha', 'wet', '4.00', '0.00', '90.00']);
-  const after = (await admin.get('/api/machinery/bag-sales')).data.stock;
+  const after = (await admin.get('/api/machinery/bag-sales')).data.stock.rice;
   assert.equal(Number(after.received) - Number(before.received), 4);
   assert.equal(Number(after.toCollect) - Number(before.toCollect), 0);
 

@@ -17,16 +17,29 @@ export const BAG_UNITS = ['per_100_bags', 'bags_per_ha'];
 export const SEASONS = ['dry', 'wet'];
 export const CLIENT_CATEGORIES = ['member', 'non_member'];
 export const CROPPING_PERIODS = ['1st', '2nd', '3rd'];
+// A harvester harvests rice (palay) or corn; each crop has its own rates and its own bags.
+export const CROPS = ['rice', 'corn'];
+export const CROP_LABELS = { rice: 'rice', corn: 'corn' };
 
 export class FeeInputError extends Error {}
 
-// SQL for the bags of palay the cooperative has received from harvesting, all
-// time: each harvest's hunos; a harvest recorded before the hunos was typed in
-// (with a value of one bag) counts what was paid of its peso fee, in bags.
+// SQL for the bags of one crop ($1: rice or corn) the cooperative has received
+// from harvesting, all time: each harvest's hunos; a harvest recorded before
+// the hunos was typed in (with a value of one bag) counts what was paid of its
+// peso fee, in bags.
 export const BAGS_RECEIVED_SQL = `SELECT COALESCE(SUM(CASE WHEN s.bag_value > 0 THEN ROUND(s.amount_paid / s.bag_value, 2) ELSE COALESCE(s.fee_bags, 0) END), 0)
-  FROM machinery_services s WHERE s.unit IN ('per_100_bags', 'bags_per_ha')`;
+  FROM machinery_services s WHERE s.unit IN ('per_100_bags', 'bags_per_ha') AND s.crop = $1`;
 
 const normalizeType = (value) => String(value ?? '').trim().toLowerCase();
+
+// The rates of one service that apply to a crop. Harvesting rates are each for
+// rice or corn; other rates have no crop and apply as they are. Returns the
+// crop used: the one asked for, rice when none was asked, null for other work.
+export function ratesForCrop(rates, crop = null) {
+  if (!rates.some((rate) => rate.crop)) return { crop: null, rates };
+  const wanted = crop || 'rice';
+  return { crop: wanted, rates: rates.filter((rate) => rate.crop === wanted) };
+}
 
 // Parses a non-negative decimal into an integer scaled by 10^scale.
 export function toScaled(value, scale, label) {

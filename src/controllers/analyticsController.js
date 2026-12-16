@@ -484,6 +484,9 @@ export async function getDashboard(req, res) {
     query(`
       SELECT
         (SELECT COUNT(*)::int FROM members WHERE status = 'active') AS "totalMembers",
+        -- The active members by gender, typed in or imported in any case (M/F and Lalaki/Babae too).
+        (SELECT COUNT(*)::int FROM members WHERE status = 'active' AND LOWER(TRIM(gender)) IN ('male', 'm', 'lalaki')) AS "maleMembers",
+        (SELECT COUNT(*)::int FROM members WHERE status = 'active' AND LOWER(TRIM(gender)) IN ('female', 'f', 'babae')) AS "femaleMembers",
         -- Members (terminated ones left out) with and without a login account.
         (SELECT COUNT(*)::int FROM members m WHERE m.status <> 'archived' AND EXISTS (SELECT 1 FROM users u WHERE u.member_id = m.id)) AS "registeredMembers",
         (SELECT COUNT(*)::int FROM members m WHERE m.status <> 'archived' AND NOT EXISTS (SELECT 1 FROM users u WHERE u.member_id = m.id)) AS "unregisteredMembers",
