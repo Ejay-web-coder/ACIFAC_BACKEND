@@ -22,6 +22,8 @@ import { announcementRoutes, eventRoutes, legalDocumentRoutes, notificationRoute
 import { duesRoutes, pushRoutes } from './routes/duesRoutes.js';
 import { otherIncomeRoutes } from './routes/otherIncomeRoutes.js';
 import { paymentChannelRoutes, paymentSubmissionRoutes } from './routes/onlinePaymentRoutes.js';
+// Cash Ledger: a module of its own (src/cashLedger, ledger_* tables); removing this import and its app.use removes it.
+import { cashLedgerRoutes } from './cashLedger/routes.js';
 import { flushPushOutbox, pushAfterResponse } from './services/pushService.js';
 import { refreshDuesReminders } from './services/dues.js';
 import { refreshLoyaltyMilestones } from './services/loyalty.js';
@@ -113,6 +115,7 @@ export function createApp() {
   app.use('/api/other-income', otherIncomeRoutes);
   app.use('/api/payment-submissions', paymentSubmissionRoutes);
   app.use('/api/payment-channels', paymentChannelRoutes);
+  app.use('/api/cash-ledger', cashLedgerRoutes);
 
   app.use('/api', (req, res) => res.status(404).json({ success: false, message: 'Endpoint not found.' }));
   app.use(errorHandler);

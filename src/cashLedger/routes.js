@@ -1,0 +1,31 @@
+import express from 'express';
+import { requireAdmin, requireAuth } from '../middleware/auth.js';
+import {
+  createCategory, createEntry, createImport, createYear, deleteCategory, deleteEntry, deleteYear, entryHistory, getEntry, lastEntryOfPayee,
+  listCategories, listEntries, listImports, listParticulars, listYears, reorderCategories, undoImport, updateCategory, updateEntry, updateYear,
+} from './controller.js';
+
+// Cash Ledger (the office's cash book): administrators only. The whole module
+// is this folder, mounted once in src/app.js, and its ledger_* tables.
+export const cashLedgerRoutes = express.Router()
+  .use(requireAuth, requireAdmin)
+  .get('/years', listYears)
+  .post('/years', createYear)
+  .patch('/years/:id', updateYear)
+  .delete('/years/:id', deleteYear)
+  .get('/years/:id/entries', listEntries)
+  .get('/years/:id/imports', listImports)
+  .post('/years/:id/imports', createImport)
+  .delete('/imports/:id', undoImport)
+  .get('/categories', listCategories)
+  .post('/categories', createCategory)
+  .put('/categories/order', reorderCategories)
+  .patch('/categories/:id', updateCategory)
+  .delete('/categories/:id', deleteCategory)
+  .get('/particulars', listParticulars)
+  .get('/last-entry', lastEntryOfPayee)
+  .post('/entries', createEntry)
+  .get('/entries/:id', getEntry)
+  .put('/entries/:id', updateEntry)
+  .delete('/entries/:id', deleteEntry)
+  .get('/entries/:id/history', entryHistory);
