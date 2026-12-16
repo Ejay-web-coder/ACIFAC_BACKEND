@@ -24,6 +24,8 @@ import { otherIncomeRoutes } from './routes/otherIncomeRoutes.js';
 import { paymentChannelRoutes, paymentSubmissionRoutes } from './routes/onlinePaymentRoutes.js';
 // Cash Ledger: a module of its own (src/cashLedger, ledger_* tables); removing this import and its app.use removes it.
 import { cashLedgerRoutes } from './cashLedger/routes.js';
+// Financial Record saved for every administrator (src/financialRecords, financial_record_books).
+import { financialRecordBody, financialRecordRoutes } from './financialRecords/routes.js';
 import { flushPushOutbox, pushAfterResponse } from './services/pushService.js';
 import { refreshDuesReminders } from './services/dues.js';
 import { refreshLoyaltyMilestones } from './services/loyalty.js';
@@ -46,6 +48,7 @@ export function createApp() {
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   }));
   app.use(securityHeaders);
+  app.use('/api/financial-records', financialRecordBody);
   app.use(express.json({ limit: '1mb' }));
   app.use(cookieParser());
 
@@ -116,6 +119,7 @@ export function createApp() {
   app.use('/api/payment-submissions', paymentSubmissionRoutes);
   app.use('/api/payment-channels', paymentChannelRoutes);
   app.use('/api/cash-ledger', cashLedgerRoutes);
+  app.use('/api/financial-records', financialRecordRoutes);
 
   app.use('/api', (req, res) => res.status(404).json({ success: false, message: 'Endpoint not found.' }));
   app.use(errorHandler);
