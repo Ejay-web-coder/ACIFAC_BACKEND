@@ -1,6 +1,6 @@
 import { computeServiceFee, findRateForDate, rateForClient } from '../../src/services/machineryFees.js';
 import { centsToString, toCents } from '../../src/utils/money.js';
-import { addDays, stampSql } from './support.js';
+import { addDays, sampleHunos, stampSql } from './support.js';
 
 // A year of machinery records on the machines and rates already in the
 // database (hand tractors with rotavator, squadrone and tudling rates;
@@ -32,8 +32,6 @@ const NON_MEMBERS = [
 // Harvest in April-May and October-November; land preparation before the two plantings.
 const HARVEST_MONTHS = new Set([4, 5, 10, 11]);
 const PREPARATION = ['Rotavator', 'Rotavator', 'Squadrone', 'Tudling'];
-// One bag of fresh palay: 50 kg at PHP 18 a kilo.
-const BAG = { kgPerBag: '50', pricePerKg: '18' };
 // Running costs of a machine in a month it worked, as a share of the fees it
 // was paid that month, so every month's machinery income stays positive:
 // [category, share of the fees, what for].
@@ -94,13 +92,16 @@ async function seedServices(ctx) {
     const rate = choices[index % choices.length];
     const member = typeof who === 'string' ? ctx.member(who) : null;
     const clientCategory = member ? 'member' : 'non_member';
-    const bags = rate.unit === 'per_100_bags';
-    const fee = computeServiceFee({ unit: rate.unit, rate: rateForClient(rate, clientCategory), areaHa, days: null, totalBags: bags ? totalBags || String(Math.round(Number(areaHa) * 95)) : totalBags, ...BAG });
+    const bags = rate.unit === 'per_100_bags' || rate.unit === 'bags_per_ha';
+    const harvested = bags ? totalBags || String(Math.round(Number(areaHa) * 95)) : null;
+    const share = rateForClient(rate, clientCategory);
+    // A harvest is paid in hunos (bags), so its peso fee is 0 and nothing is paid in pesos.
+    const fee = computeServiceFee({ unit: rate.unit, rate: share, areaHa, days: null, totalBags: harvested, feeBags: bags ? sampleHunos(rate.unit, share, harvested, areaHa) : undefined });
     const paidCents = paid === 'full' ? toCents(fee.feeAmount) : paid === 'partial' ? Math.floor(toCents(fee.feeAmount) / 200) * 100 : 0;
     rows.push({
       machineryId: rate.machineryId, serviceType: rate.serviceType, date: serviceDate, clientCategory, memberId: member?.id ?? null,
       name: member?.fullName ?? who.name, address: member?.address ?? who.address, unit: rate.unit, areaHa,
-      totalBags: bags ? totalBags || String(Math.round(Number(areaHa) * 95)) : null, feeBags: fee.feeBags, bagValue: fee.bagValue,
+      totalBags: harvested, feeBags: fee.feeBags,
       rateId: rate.id, rateUsed: fee.rateUsed, feeAmount: fee.feeAmount, paid: paidCents > 0 ? centsToString(paidCents) : null, bagsUnit: bags,
     });
   }
@@ -110,20 +111,19 @@ async function seedServices(ctx) {
   const column = (pick) => rows.map(pick);
   const ids = (await client.query(
     `INSERT INTO machinery_services (machinery_id, service_type, service_date, cropping_period, year, client_category, member_id, client_name, client_address,
-       unit, area_ha, total_bags, fee_bags, bag_value, kg_per_bag, price_per_kg, rate_id, rate_used, fee_amount, recorded_by, created_at, updated_at)
+       unit, area_ha, total_bags, fee_bags, rate_id, rate_used, fee_amount, recorded_by, created_at, updated_at)
      SELECT r.machinery_id, r.service_type, r.day, CASE WHEN EXTRACT(MONTH FROM r.day) <= 7 THEN '1st' ELSE '2nd' END, EXTRACT(YEAR FROM r.day)::int,
-            r.client_category, r.member_id, r.client_name, r.client_address, r.unit, r.area, r.total_bags, r.fee_bags, r.bag_value,
-            CASE WHEN r.bags THEN $17::numeric END, CASE WHEN r.bags THEN $18::numeric END, r.rate_id, r.rate_used, r.fee, $19, ${stampSql('r.day', '16:00')}, ${stampSql('r.day', '16:00')}
+            r.client_category, r.member_id, r.client_name, r.client_address, r.unit, r.area, r.total_bags, r.fee_bags,
+            r.rate_id, r.rate_used, r.fee, $15, ${stampSql('r.day', '16:00')}, ${stampSql('r.day', '16:00')}
      FROM unnest($1::text[], $2::text[], $3::date[], $4::text[], $5::int[], $6::text[], $7::text[], $8::text[], $9::numeric[], $10::numeric[], $11::numeric[],
-                 $12::numeric[], $13::int[], $14::numeric[], $15::numeric[], $16::boolean[]) WITH ORDINALITY
-          AS r(machinery_id, service_type, day, client_category, member_id, client_name, client_address, unit, area, total_bags, fee_bags, bag_value,
-               rate_id, rate_used, fee, bags, ord)
+                 $12::int[], $13::numeric[], $14::numeric[]) WITH ORDINALITY
+          AS r(machinery_id, service_type, day, client_category, member_id, client_name, client_address, unit, area, total_bags, fee_bags,
+               rate_id, rate_used, fee, ord)
      ORDER BY r.ord
      RETURNING id`,
     [column((r) => r.machineryId), column((r) => r.serviceType), column((r) => r.date), column((r) => r.clientCategory), column((r) => r.memberId),
       column((r) => r.name), column((r) => r.address), column((r) => r.unit), column((r) => r.areaHa), column((r) => r.totalBags), column((r) => r.feeBags),
-      column((r) => r.bagValue), column((r) => r.rateId), column((r) => r.rateUsed), column((r) => r.feeAmount), column((r) => r.bagsUnit),
-      BAG.kgPerBag, BAG.pricePerKg, ctx.admin.id]
+      column((r) => r.rateId), column((r) => r.rateUsed), column((r) => r.feeAmount), ctx.admin.id]
   )).rows.map((row) => row.id);
   rows.forEach((row, index) => { row.id = ids[index]; });
   // Payments keep machinery_services.amount_paid up to date through a trigger.
@@ -273,23 +273,23 @@ async function seedRentals(ctx) {
   }
 }
 
-// Bag Sales: the cooperative keeps the bags of palay harvest fees are paid in
+// Bag Sales: the cooperative keeps the bags of palay of each harvest's hunos
 // and sells them to a buyer in town a few weeks later at the price of the day.
 // Each harvest month's bags are sold in two lots (most of them, the rest kept
 // for a better price), so the bags on hand never go below what the sample
-// harvests brought in. (Not part of net income: the fee is, when it is paid.)
+// harvests brought in.
 const BAG_BUYERS = ['Santa Cruz Rice Mill', 'JRM Palay Trading', 'San Jose Grains Center', 'NFA Occidental Mindoro'];
 async function seedBagSales(ctx, services) {
   const { client, today } = ctx;
   if (!(await client.query(`SELECT to_regclass('public.machinery_bag_sales') AS t`)).rows[0].t) return;
   const months = new Map();
   for (const service of services) {
-    if (!service.bagsUnit || !service.paid || !(Number(service.bagValue) > 0)) continue;
+    if (!service.bagsUnit || !(Number(service.feeBags) > 0)) continue;
     const month = service.date.slice(0, 7);
     const entry = months.get(month) ?? { lastDay: service.date, bagHundredths: 0 };
     if (entry.lastDay < service.date) entry.lastDay = service.date;
-    // Bags received, as Bag Sales counts them: amount paid / value of a bag, to 2 decimals.
-    entry.bagHundredths += Math.round((toCents(service.paid) / toCents(service.bagValue)) * 100);
+    // Bags received, as Bag Sales counts them: the hunos.
+    entry.bagHundredths += Math.round(Number(service.feeBags) * 100);
     months.set(month, entry);
   }
   const sales = [];
@@ -306,7 +306,7 @@ async function seedBagSales(ctx, services) {
   if (!sales.length) return;
   await client.query(
     `INSERT INTO machinery_bag_sales (sale_date, bags, price_per_bag, buyer, notes, recorded_by, created_at, updated_at)
-     SELECT r.day, r.bags, r.price, r.buyer, 'Palay from harvest fees', $5, ${stampSql('r.day', '14:00')}, ${stampSql('r.day', '14:00')}
+     SELECT r.day, r.bags, r.price, r.buyer, 'Palay from the hunos of harvests', $5, ${stampSql('r.day', '14:00')}, ${stampSql('r.day', '14:00')}
      FROM unnest($1::date[], $2::numeric[], $3::numeric[], $4::text[]) AS r(day, bags, price, buyer)`,
     [sales.map((s) => s.saleDate), sales.map((s) => s.bags), sales.map((s) => s.price), sales.map((s) => s.buyer), ctx.admin.id]
   );

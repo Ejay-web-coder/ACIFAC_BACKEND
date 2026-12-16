@@ -30,13 +30,12 @@ test('report case: Eleseo Acosta, Squadrone, 1 ha on 2026-06-11', () => {
   assert.deepEqual(paymentSummary(fee.feeAmount, '2000.00'), { balance: '1400.00', paymentStatus: 'partial' });
 });
 
-test('report case: harvest of 100 bags is 10 bags for a member and 12 for a non-member', () => {
-  const member = computeServiceFee({ unit: 'per_100_bags', rate: rateForClient(harvestRate, 'member'), totalBags: 100, bagValue: '1000' });
-  const nonMember = computeServiceFee({ unit: 'per_100_bags', rate: rateForClient(harvestRate, 'non_member'), totalBags: 100, bagValue: '1000' });
-  assert.equal(member.feeBags, '10.00');
-  assert.equal(member.feeAmount, '10000.00');
-  assert.equal(nonMember.feeBags, '12.00');
-  assert.equal(nonMember.feeAmount, '12000.00');
+test('report case: a harvest keeps the hunos typed in and the rate of the day, with no peso fee', () => {
+  const member = computeServiceFee({ unit: 'per_100_bags', rate: rateForClient(harvestRate, 'member'), totalBags: 100, feeBags: '10' });
+  const nonMember = computeServiceFee({ unit: 'per_100_bags', rate: rateForClient(harvestRate, 'non_member'), totalBags: 100, feeBags: '12' });
+  assert.deepEqual([member.feeBags, member.rateUsed, member.feeAmount], ['10.00', '10.00', '0.00']);
+  assert.deepEqual([nonMember.feeBags, nonMember.rateUsed, nonMember.feeAmount], ['12.00', '12.00', '0.00']);
+  assert.deepEqual(paymentSummary(member.feeAmount, '0'), { balance: '0.00', paymentStatus: 'full' }, 'nothing is owed in pesos');
 });
 
 test('the rate valid on the service date is used when rates change mid-season', () => {
@@ -54,15 +53,11 @@ test('no rate is found before a service type starts or for an unknown type', () 
   assert.equal(findRateForDate(tractorRates, 'Plowing', '2026-06-01'), null);
 });
 
-test('harvest bag value can come from kg per bag x paddy price, and fractional bags round to centavos', () => {
-  const fresh = computeServiceFee({ unit: 'per_100_bags', rate: '10', totalBags: '57', kgPerBag: '50', pricePerKg: '14' });
-  assert.equal(fresh.bagValue, '700.00');
-  assert.equal(fresh.feeBags, '5.70');
-  assert.equal(fresh.feeAmount, '3990.00');
-  const dry = computeServiceFee({ unit: 'per_100_bags', rate: '12', totalBags: '33.5', kgPerBag: '45.5', pricePerKg: '24' });
-  assert.equal(dry.feeBags, '4.02');
-  assert.equal(dry.bagValue, '1092.00');
-  assert.equal(dry.feeAmount, '4389.84');
+test('the hunos is entered as it is, with no value of a bag', () => {
+  const fresh = computeServiceFee({ unit: 'per_100_bags', rate: '10', totalBags: '57', feeBags: '5.7', bagValue: '700', kgPerBag: '50', pricePerKg: '14' });
+  assert.deepEqual(fresh, { rateUsed: '10.00', feeBags: '5.70', bagValue: null, feeAmount: '0.00' }, 'a value of a bag sent is ignored');
+  assert.equal(computeServiceFee({ unit: 'per_100_bags', rate: '12', feeBags: '4.02' }).feeBags, '4.02', 'the bags harvested are not needed');
+  assert.equal(computeServiceFee({ unit: 'per_100_bags', rate: '12', totalBags: '4.02', feeBags: '4.02' }).feeBags, '4.02', 'up to all the bags harvested');
 });
 
 test('area fees are exact for small fractions of a hectare', () => {
@@ -79,7 +74,8 @@ test('invalid quantities are rejected with a clear message', () => {
   assert.throws(() => computeServiceFee({ unit: 'per_ha', rate: '3800', areaHa: '0' }), /more than zero/);
   assert.throws(() => computeServiceFee({ unit: 'per_ha', rate: '3800', areaHa: '-1' }), /zero or more/);
   assert.throws(() => computeServiceFee({ unit: 'per_ha', rate: '3800', areaHa: '1.23456' }), /4 decimal places/);
-  assert.throws(() => computeServiceFee({ unit: 'per_100_bags', rate: '10', totalBags: '100' }), /value of one bag/);
+  assert.throws(() => computeServiceFee({ unit: 'per_100_bags', rate: '10', totalBags: '100' }), /Enter the hunos/);
+  assert.throws(() => computeServiceFee({ unit: 'per_100_bags', rate: '10', totalBags: '100', feeBags: '101' }), /more than the total bags harvested/);
   assert.throws(() => rateForClient(harvestRate, 'guest'), FeeInputError);
 });
 

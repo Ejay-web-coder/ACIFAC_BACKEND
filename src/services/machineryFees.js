@@ -2,11 +2,12 @@
 // All arithmetic is exact: decimals are parsed into BigInt values with a fixed
 // number of decimal places, and results are rounded half-up to centavos.
 //   per_ha        fee = area_ha x rate
-//   per_100_bags  fee_bags = total_bags x rate / 100, fee = fee_bags x bag_value
-//                 (bag_value entered, or kg_per_bag x price_per_kg)
 //   per_day       fee = days x rate
-//   bags_per_ha   fee_bags = area_ha x rate, fee = fee_bags x bag_value
-//                 (wet-season harvesting, charged by area)
+//   per_100_bags  harvesting (per 100 bags, dry season) and
+//   bags_per_ha   harvesting (per hectare, wet season): paid in bags of palay,
+//                 the hunos, which the office types in from the harvest. There
+//                 is no peso fee (0) and no value of a bag; the rate is kept
+//                 only as the rate of the day (rate_used).
 // A rate may be for the dry season, the wet season, or the whole year
 // (season null). The Combined Harvester Policy charges harvesting by season.
 
@@ -18,6 +19,12 @@ export const CLIENT_CATEGORIES = ['member', 'non_member'];
 export const CROPPING_PERIODS = ['1st', '2nd', '3rd'];
 
 export class FeeInputError extends Error {}
+
+// SQL for the bags of palay the cooperative has received from harvesting, all
+// time: each harvest's hunos; a harvest recorded before the hunos was typed in
+// (with a value of one bag) counts what was paid of its peso fee, in bags.
+export const BAGS_RECEIVED_SQL = `SELECT COALESCE(SUM(CASE WHEN s.bag_value > 0 THEN ROUND(s.amount_paid / s.bag_value, 2) ELSE COALESCE(s.fee_bags, 0) END), 0)
+  FROM machinery_services s WHERE s.unit IN ('per_100_bags', 'bags_per_ha')`;
 
 const normalizeType = (value) => String(value ?? '').trim().toLowerCase();
 
@@ -70,8 +77,11 @@ export function rateForClient(rate, clientCategory) {
   return String(clientCategory === 'non_member' ? rate.nonMemberRate : rate.memberRate);
 }
 
-// Returns decimal strings ready for NUMERIC columns.
-export function computeServiceFee({ unit, rate, areaHa, days, totalBags, bagValue, kgPerBag, pricePerKg }) {
+const given = (value) => value !== undefined && value !== null && String(value).trim() !== '';
+
+// Returns decimal strings ready for NUMERIC columns. feeBags is the hunos of a
+// harvest, in bags, as entered.
+export function computeServiceFee({ unit, rate, areaHa, days, totalBags, feeBags }) {
   if (!SERVICE_UNITS.includes(unit)) throw new FeeInputError('Unknown rate unit.');
   const rateScaled = toScaled(rate, 2, 'Rate');
   const result = { rateUsed: fromScaled(rateScaled, 2), feeBags: null, bagValue: null };
@@ -82,41 +92,18 @@ export function computeServiceFee({ unit, rate, areaHa, days, totalBags, bagValu
     return { ...result, feeAmount: fromScaled(divRound(area * rateScaled, 10000n), 2) };
   }
 
-  // Wet-season harvesting: a number of bags for each hectare harvested.
-  if (unit === 'bags_per_ha') {
-    const area = toScaled(areaHa, 4, 'Area (ha)');
-    if (area === 0n) throw new FeeInputError('Area (ha) must be more than zero.');
-    // area (4 places) x rate (2 places) = 6 places; back to 2 places.
-    const feeBags = divRound(area * rateScaled, 10000n);
-    const value = bagValueOf({ bagValue, kgPerBag, pricePerKg });
-    return { ...result, feeBags: fromScaled(feeBags, 2), bagValue: fromScaled(value, 2), feeAmount: fromScaled(divRound(feeBags * value, 100n), 2) };
-  }
-
   if (unit === 'per_day') {
     const count = Number(days);
     if (!Number.isInteger(count) || count <= 0) throw new FeeInputError('Days must be a whole number of at least 1.');
     return { ...result, feeAmount: fromScaled(BigInt(count) * rateScaled, 2) };
   }
 
-  const bags = toScaled(totalBags, 2, 'Total bags');
-  if (bags === 0n) throw new FeeInputError('Total bags must be more than zero.');
-  // bags (2 places) x rate (2 places) = 4 places; / 100 bags, back to 2 places.
-  const feeBags = divRound(bags * rateScaled, 10000n);
-  const value = bagValueOf({ bagValue, kgPerBag, pricePerKg });
-  return {
-    ...result,
-    feeBags: fromScaled(feeBags, 2),
-    bagValue: fromScaled(value, 2),
-    feeAmount: fromScaled(divRound(feeBags * value, 100n), 2),
-  };
-}
-
-// The peso value of one bag (2 places): entered, or kg per bag x price per kg.
-function bagValueOf({ bagValue, kgPerBag, pricePerKg }) {
-  const given = (value) => value !== undefined && value !== null && String(value).trim() !== '';
-  if (given(bagValue)) return toScaled(bagValue, 2, 'Bag value');
-  if (given(kgPerBag) && given(pricePerKg)) return divRound(toScaled(kgPerBag, 2, 'Kg per bag') * toScaled(pricePerKg, 2, 'Price per kg'), 100n);
-  throw new FeeInputError('Enter the value of one bag, or kg per bag and the price per kg.');
+  // Harvesting, both seasons: the hunos is entered, never worked out from the rate.
+  if (!given(feeBags)) throw new FeeInputError('Enter the hunos, in bags.');
+  const hunos = toScaled(feeBags, 2, 'Hunos');
+  if (hunos === 0n) throw new FeeInputError('Hunos must be more than zero.');
+  if (given(totalBags) && hunos > toScaled(totalBags, 2, 'Total bags')) throw new FeeInputError('Hunos cannot be more than the total bags harvested.');
+  return { ...result, feeBags: fromScaled(hunos, 2), feeAmount: '0.00' };
 }
 
 // Mirrors the generated columns of machinery_services.

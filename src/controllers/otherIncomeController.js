@@ -1,7 +1,7 @@
 import { query, withTransaction } from '../config/db.js';
 import { capitalChange, createAuditLog } from '../utils/audit.js';
 import { isValidDateOnly, todayDateOnly } from '../utils/dates.js';
-import { badRequest, cleanString, currentUserId, getRequestMeta, notFound, optionalString, parseId } from '../utils/http.js';
+import { badRequest, cleanString, conflict, currentUserId, getRequestMeta, notFound, optionalString, parseId } from '../utils/http.js';
 import { centsToString, parseMoneyInput, toCents } from '../utils/money.js';
 import { displayName } from '../utils/people.js';
 
@@ -72,4 +72,51 @@ export async function deleteOtherIncome(req, res) {
     });
   });
   return res.json({ success: true, message: 'Other income deleted.' });
+}
+
+// The choices the office keeps for the source (Other Income > Source). Only
+// suggestions: any other source may be typed, and removing a choice does not
+// change the entries recorded with it.
+const sourceSelect = 'SELECT id, name FROM other_income_sources';
+
+// GET /api/other-income/sources : the choices, in alphabetical order.
+export async function listOtherIncomeSources(req, res) {
+  const rows = (await query(`${sourceSelect} ORDER BY lower(name), id`)).rows;
+  return res.json({ success: true, data: rows });
+}
+
+// POST /api/other-income/sources { name }
+export async function createOtherIncomeSource(req, res) {
+  const name = cleanString(req.body?.name, 200).replace(/\s+/g, ' ');
+  if (!name) throw badRequest('Enter the name of the choice.');
+  const row = await withTransaction(async (client) => {
+    let inserted;
+    try {
+      inserted = (await client.query(`INSERT INTO other_income_sources (name, created_by) VALUES ($1, $2) RETURNING id, name`, [name, currentUserId(req)])).rows[0];
+    } catch (error) {
+      if (error?.code === '23505') throw conflict(`"${name}" is already a choice.`);
+      throw error;
+    }
+    await createAuditLog({
+      client, user: req.user, action: 'OTHER_INCOME_SOURCE_ADDED', module: MODULE, entityType: 'other_income_source', entityId: String(inserted.id),
+      description: `Added a source choice for other income: ${name}`, newValues: { name }, ...getRequestMeta(req),
+    });
+    return inserted;
+  });
+  return res.status(201).json({ success: true, data: row, message: 'Choice added.' });
+}
+
+// DELETE /api/other-income/sources/:id : entries already recorded with it keep their source.
+export async function deleteOtherIncomeSource(req, res) {
+  const id = parseId(req.params.id, 'choice ID');
+  await withTransaction(async (client) => {
+    const before = (await client.query(`${sourceSelect} WHERE id = $1 FOR UPDATE`, [id])).rows[0];
+    if (!before) throw notFound('Choice not found.');
+    await client.query('DELETE FROM other_income_sources WHERE id = $1', [id]);
+    await createAuditLog({
+      client, user: req.user, action: 'OTHER_INCOME_SOURCE_REMOVED', module: MODULE, entityType: 'other_income_source', entityId: String(id),
+      description: `Removed a source choice for other income: ${before.name}`, oldValues: { name: before.name }, ...getRequestMeta(req),
+    });
+  });
+  return res.json({ success: true, message: 'Choice removed.' });
 }

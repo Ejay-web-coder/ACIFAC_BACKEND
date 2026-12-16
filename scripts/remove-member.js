@@ -1,4 +1,5 @@
 import '../src/config/env.js';
+import { BAGS_RECEIVED_SQL } from '../src/services/machineryFees.js';
 
 // Removes the members you name and everything that belongs to them, and
 // nothing else:
@@ -228,7 +229,7 @@ async function removeMembers(client, members) {
   let warning = null;
   if (await tableExists(client, 'machinery_bag_sales')) {
     const stock = (await client.query(
-      `SELECT (SELECT COALESCE(SUM(ROUND(s.amount_paid / s.bag_value, 2)), 0) FROM machinery_services s WHERE s.unit IN ('per_100_bags', 'bags_per_ha') AND s.bag_value > 0)
+      `SELECT (${BAGS_RECEIVED_SQL})
               - (SELECT COALESCE(SUM(bags), 0) FROM machinery_bag_sales) AS on_hand`
     )).rows[0].on_hand;
     if (Number(stock) < 0) warning = `Warning: after this, Bag Sales would show ${stock} bags on hand (bags of their harvests were sold).`;

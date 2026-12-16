@@ -17,16 +17,17 @@ describe('Machinery fee input checks (toScaled, fromScaled, FeeInputError)', () 
   test('blank values and zero quantities are refused', () => {
     expect(() => computeServiceFee({ unit: 'per_ha', rate: '', areaHa: '1' })).toThrow('Rate must be a number that is zero or more.');
     expect(() => computeServiceFee({ unit: 'per_ha', rate: '3800', areaHa: '0' })).toThrow('Area (ha) must be more than zero.');
-    expect(() => computeServiceFee({ unit: 'per_100_bags', rate: '10', totalBags: '0', bagValue: '1000' })).toThrow('Total bags must be more than zero.');
+    expect(() => computeServiceFee({ unit: 'per_100_bags', rate: '10', totalBags: '100', feeBags: '0' })).toThrow('Hunos must be more than zero.');
   });
 
   test('days must be a whole number of at least one', () => {
     for (const days of [0, 1.5, 'two']) expect(() => computeServiceFee({ unit: 'per_day', rate: '800', days })).toThrow('Days must be a whole number of at least 1.');
   });
 
-  test('a harvest fee needs the bag value, or kilos per bag and the price per kilo', () => {
-    expect(() => computeServiceFee({ unit: 'per_100_bags', rate: '10', totalBags: 100 })).toThrow('Enter the value of one bag, or kg per bag and the price per kg.');
-    expect(() => computeServiceFee({ unit: 'per_100_bags', rate: '10', totalBags: 100, kgPerBag: '50' })).toThrow(FeeInputError);
+  test('a harvest needs the hunos, no more than the bags harvested', () => {
+    expect(() => computeServiceFee({ unit: 'per_100_bags', rate: '10', totalBags: 100 })).toThrow('Enter the hunos, in bags.');
+    expect(() => computeServiceFee({ unit: 'bags_per_ha', rate: '4', areaHa: '1', feeBags: '' })).toThrow(FeeInputError);
+    expect(() => computeServiceFee({ unit: 'per_100_bags', rate: '10', totalBags: '100', feeBags: '100.01' })).toThrow('Hunos cannot be more than the total bags harvested.');
   });
 
   test('edge case: too many decimal places and unknown rate units are refused', () => {

@@ -9,7 +9,7 @@ import { formatDateOnly, isValidDateOnly, todayDateOnly } from '../utils/dates.j
 import { badRequest, cleanString, conflict, currentUserId, getRequestMeta, notFound, optionalString, paginationMeta, parseId, parsePagination } from '../utils/http.js';
 import { centsToString, parseMoneyInput, toCents } from '../utils/money.js';
 import {
-  BAG_UNITS, CLIENT_CATEGORIES, CROPPING_PERIODS, SEASONS, SERVICE_UNITS, FeeInputError, computeServiceFee, findRateForDate, fromScaled, rateForClient,
+  BAGS_RECEIVED_SQL, BAG_UNITS, CLIENT_CATEGORIES, CROPPING_PERIODS, SEASONS, SERVICE_UNITS, FeeInputError, computeServiceFee, findRateForDate, fromScaled, rateForClient,
   seasonForDate, toScaled,
 } from '../services/machineryFees.js';
 import { EXPENSE_CATEGORIES, buildPhilmechReport } from '../services/philmechReport.js';
@@ -157,9 +157,8 @@ function readServiceInput(body, { quote = false } = {}) {
     areaHa: readDecimal(body.areaHa, 'Area (ha)', 4),
     days: body.days === undefined || body.days === null || body.days === '' ? null : Number(body.days),
     totalBags: readDecimal(body.totalBags, 'Total bags', 2),
-    bagValue: readDecimal(body.bagValue, 'Bag value', 2),
-    kgPerBag: readDecimal(body.kgPerBag, 'Kg per bag', 2),
-    pricePerKg: readDecimal(body.pricePerKg, 'Price per kg', 2),
+    // A harvest's hunos, in bags, typed in by the office.
+    feeBags: readDecimal(body.feeBags, 'Hunos', 2),
     feeAmount: readMoney(body.feeAmount, 'Fee', { required: false }),
     feeOverrideReason: cleanString(body.feeOverrideReason, 500),
     rentalRequestId: body.rentalRequestId === undefined || body.rentalRequestId === null || body.rentalRequestId === '' ? null : parseId(body.rentalRequestId, 'rental request'),
@@ -195,7 +194,9 @@ async function priceService(db, input) {
 }
 
 // Applies an optional fee change: the computed fee is kept for the report.
-function settleFee(input, fee) {
+// A harvest is paid in hunos (bags), so it has no peso fee to change.
+function settleFee(input, fee, unit) {
+  if (isBagUnit(unit)) return { feeAmount: fee.feeAmount, computedFeeAmount: null, feeOverrideReason: null };
   const computedCents = toCents(fee.feeAmount);
   if (input.feeAmount === null || input.feeAmount === computedCents) {
     return { feeAmount: fee.feeAmount, computedFeeAmount: null, feeOverrideReason: null };
@@ -279,20 +280,20 @@ export async function createService(req, res) {
   const paymentDate = amountPaid > 0 ? readDate(req.body?.paymentDate || input.serviceDate, 'payment date') : null;
   const service = await withTransaction(async (client) => {
     const { machine, rate, fee } = await priceService(client, input);
-    const settled = settleFee(input, fee);
+    const settled = settleFee(input, fee, rate.unit);
+    if (isBagUnit(rate.unit) && amountPaid > 0) throw badRequest('A harvest is paid in hunos (bags), not in pesos: leave the amount paid empty.');
     if (amountPaid > toCents(settled.feeAmount)) throw badRequest('The amount paid is more than the fee.');
     const who = await resolveClient(client, input);
     await assertRentalRequest(client, input.rentalRequestId, machine.id);
     const inserted = await client.query(
       `INSERT INTO machinery_services (
          machinery_id, service_type, service_date, cropping_period, year, client_category, member_id, client_name, client_address,
-         unit, area_ha, days, total_bags, fee_bags, bag_value, kg_per_bag, price_per_kg, rate_id, rate_used,
+         unit, area_ha, days, total_bags, fee_bags, rate_id, rate_used,
          computed_fee_amount, fee_amount, fee_override_reason, rental_request_id, recorded_by, notes, season, operator_name)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11::numeric, 0), $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11::numeric, 0), $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
        RETURNING id`,
       [machine.id, rate.serviceType, input.serviceDate, input.croppingPeriod, input.year, input.clientCategory, who.memberId, who.clientName, who.clientAddress,
-        rate.unit, input.areaHa, rate.unit === 'per_day' ? input.days : null, isBagUnit(rate.unit) ? input.totalBags : null, fee.feeBags, fee.bagValue,
-        isBagUnit(rate.unit) ? input.kgPerBag : null, isBagUnit(rate.unit) ? input.pricePerKg : null, rate.id, fee.rateUsed,
+        rate.unit, input.areaHa, rate.unit === 'per_day' ? input.days : null, isBagUnit(rate.unit) ? input.totalBags : null, fee.feeBags, rate.id, fee.rateUsed,
         settled.computedFeeAmount, settled.feeAmount, settled.feeOverrideReason, input.rentalRequestId, currentUserId(req), input.notes, rate.season ?? null, input.operatorName]
     );
     const id = inserted.rows[0].id;
@@ -317,21 +318,24 @@ export async function updateService(req, res) {
     const before = (await client.query(`${serviceSelect} WHERE s.id = $1 FOR UPDATE OF s`, [id])).rows[0];
     if (!before) throw notFound('Service not found.');
     const { machine, rate, fee } = await priceService(client, input);
-    const settled = settleFee(input, fee);
+    const settled = settleFee(input, fee, rate.unit);
     if (toCents(settled.feeAmount) < toCents(before.amountPaid)) {
-      throw conflict(`₱${Number(before.amountPaid).toLocaleString('en-PH', { minimumFractionDigits: 2 })} was already collected, so the fee cannot be lower than that. Void a payment first.`);
+      const collected = `₱${Number(before.amountPaid).toLocaleString('en-PH', { minimumFractionDigits: 2 })}`;
+      throw conflict(isBagUnit(rate.unit)
+        ? `${collected} was collected for this harvest when harvests were charged in pesos. A harvest is now paid in hunos (bags), so void those payments first (Payments), then save.`
+        : `${collected} was already collected, so the fee cannot be lower than that. Void a payment first.`);
     }
     const who = await resolveClient(client, input);
     await assertRentalRequest(client, input.rentalRequestId, machine.id);
+    // The value of a bag is no longer kept: a harvest saved again loses its old one.
     await client.query(
       `UPDATE machinery_services SET machinery_id = $2, service_type = $3, service_date = $4, cropping_period = $5, year = $6, client_category = $7,
          member_id = $8, client_name = $9, client_address = $10, unit = $11, area_ha = COALESCE($12::numeric, 0), days = $13, total_bags = $14, fee_bags = $15,
-         bag_value = $16, kg_per_bag = $17, price_per_kg = $18, rate_id = $19, rate_used = $20, computed_fee_amount = $21, fee_amount = $22,
-         fee_override_reason = $23, rental_request_id = $24, notes = $25, season = $26, operator_name = $27, updated_at = NOW()
+         bag_value = NULL, kg_per_bag = NULL, price_per_kg = NULL, rate_id = $16, rate_used = $17, computed_fee_amount = $18, fee_amount = $19,
+         fee_override_reason = $20, rental_request_id = $21, notes = $22, season = $23, operator_name = $24, updated_at = NOW()
        WHERE id = $1`,
       [id, machine.id, rate.serviceType, input.serviceDate, input.croppingPeriod, input.year, input.clientCategory, who.memberId, who.clientName, who.clientAddress,
-        rate.unit, input.areaHa, rate.unit === 'per_day' ? input.days : null, isBagUnit(rate.unit) ? input.totalBags : null, fee.feeBags, fee.bagValue,
-        isBagUnit(rate.unit) ? input.kgPerBag : null, isBagUnit(rate.unit) ? input.pricePerKg : null, rate.id, fee.rateUsed,
+        rate.unit, input.areaHa, rate.unit === 'per_day' ? input.days : null, isBagUnit(rate.unit) ? input.totalBags : null, fee.feeBags, rate.id, fee.rateUsed,
         settled.computedFeeAmount, settled.feeAmount, settled.feeOverrideReason, input.rentalRequestId, input.notes, rate.season ?? null, input.operatorName]
     );
     const row = (await client.query(`${serviceSelect} WHERE s.id = $1`, [id])).rows[0];
@@ -494,10 +498,12 @@ export async function deleteExpense(req, res) {
 }
 
 // ----- Bags of palay from harvesting, and their sales -------------------------------------
-// Harvesting is charged in bags (per 100 bags; in the wet season per hectare). What a farmer has paid of
-// a harvest fee, divided by the value of one bag, is the bags handed to the
-// cooperative; the balance is the bags still to collect. The cooperative sells
-// the bags later at the price of the day, so every sale keeps its own price.
+// Harvesting is paid in bags of palay, the hunos the office enters on the
+// service; the cooperative has them from the day of the harvest. A harvest
+// recorded before that, with a value of one bag (bag_value), counts what was
+// paid of its peso fee divided by that value, and its balance is the bags
+// still to collect. The cooperative sells the bags later at the price of the
+// day, so every sale keeps its own price.
 
 const BAG_STOCK_LOCK = 'acifac-machinery-bag-stock';
 const MAX_BAGS = 100000;
@@ -513,8 +519,7 @@ const bagSaleSelect = `
 async function bagStock(db, excludeSaleId = null) {
   const row = (await db.query(
     `SELECT
-       (SELECT COALESCE(SUM(ROUND(s.amount_paid / s.bag_value, 2)), 0) FROM machinery_services s
-         WHERE s.unit IN ('per_100_bags', 'bags_per_ha') AND s.bag_value > 0) AS received,
+       (${BAGS_RECEIVED_SQL}) AS received,
        (SELECT COALESCE(SUM(ROUND(s.balance / s.bag_value, 2)), 0) FROM machinery_services s
          WHERE s.unit IN ('per_100_bags', 'bags_per_ha') AND s.bag_value > 0) AS "toCollect",
        (SELECT COALESCE(SUM(b.bags), 0) FROM machinery_bag_sales b WHERE $1::int IS NULL OR b.id <> $1) AS sold`,
@@ -558,7 +563,7 @@ async function assertBagsOnHand(db, bags, excludeSaleId = null) {
   if (bags > stock.onHand) {
     throw conflict(stock.onHand > 0n
       ? `The cooperative has only ${bagsText(stock.onHand)} on hand, so ${bagsText(bags)} cannot be sold.`
-      : 'The cooperative has no bags on hand. Bags come from harvest fees paid under Services.');
+      : 'The cooperative has no bags on hand. Bags come from the hunos of the harvests recorded under Services.');
   }
 }
 

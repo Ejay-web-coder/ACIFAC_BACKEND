@@ -88,12 +88,11 @@ test('harvester: the season of a date, and the rate for it', () => {
   assert.equal(findRateForDate(rates.slice(0, 2), 'Harvesting', '2026-11-25'), null, 'no wet rate and no all-year rate');
 });
 
-test('harvester: wet season fee in bags per hectare', () => {
-  assert.deepEqual(computeServiceFee({ unit: 'bags_per_ha', rate: '4', areaHa: '2.5', bagValue: '1000' }), { rateUsed: '4.00', feeBags: '10.00', bagValue: '1000.00', feeAmount: '10000.00' });
-  assert.deepEqual(computeServiceFee({ unit: 'bags_per_ha', rate: '5', areaHa: '0.75', kgPerBag: '50', pricePerKg: '18.5' }), { rateUsed: '5.00', feeBags: '3.75', bagValue: '925.00', feeAmount: '3468.75' });
-  assert.throws(() => computeServiceFee({ unit: 'bags_per_ha', rate: '4', areaHa: '0', bagValue: '1000' }), /Area \(ha\) must be more than zero/);
-  assert.throws(() => computeServiceFee({ unit: 'bags_per_ha', rate: '4', areaHa: '1' }), /value of one bag/);
-  assert.deepEqual(computeServiceFee({ unit: 'per_100_bags', rate: '9', totalBags: '150', bagValue: '1000' }).feeBags, '13.50', 'dry season: 9 per 100');
+test('harvester: the hunos is typed in for both seasons, in bags', () => {
+  assert.deepEqual(computeServiceFee({ unit: 'bags_per_ha', rate: '4', areaHa: '2.5', feeBags: '10' }), { rateUsed: '4.00', feeBags: '10.00', bagValue: null, feeAmount: '0.00' });
+  assert.deepEqual(computeServiceFee({ unit: 'bags_per_ha', rate: '5', feeBags: '3.75' }), { rateUsed: '5.00', feeBags: '3.75', bagValue: null, feeAmount: '0.00' }, 'the area is for the report only');
+  assert.throws(() => computeServiceFee({ unit: 'bags_per_ha', rate: '4', areaHa: '1' }), /Enter the hunos/);
+  assert.deepEqual(computeServiceFee({ unit: 'per_100_bags', rate: '9', totalBags: '150', feeBags: '13.5' }).feeBags, '13.50', 'dry season');
 });
 
 test('membership: 18 to 65 years old on the membership date', () => {

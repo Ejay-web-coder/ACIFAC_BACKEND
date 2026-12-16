@@ -5,6 +5,7 @@ import {
   createMember,
   createSavingsRecord,
   createSavingsWithdrawal,
+  deleteShareContribution,
   importMembers,
   downloadMemberDocument,
   getMember,
@@ -19,6 +20,7 @@ import {
   replaceMemberDocuments,
   restoreMember,
   updateMember,
+  updateShareContribution,
 } from '../controllers/memberController.js';
 import { createMemberLoanRequestWithIds } from '../controllers/loanIdController.js';
 import { getMemberDividend } from '../controllers/dividendController.js';
@@ -89,6 +91,9 @@ router.post('/:id/documents', memberFileUpload.fields([
   { name: 'rsbsaDocument', maxCount: 1 },
 ]), replaceMemberDocuments);
 router.post('/:id/share-contributions', addShareContribution);
+// Correct or delete one recorded by mistake (e.g. saved twice); not one from dues or a loan.
+router.put('/:id/share-contributions/:contributionId', updateShareContribution);
+router.delete('/:id/share-contributions/:contributionId', deleteShareContribution);
 router.put('/:id', updateMember);
 router.patch('/:id/archive', archiveMember);
 router.patch('/:id/restore', restoreMember);

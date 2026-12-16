@@ -557,6 +557,41 @@ test('savings deposits and share capital are separate ledgers', { skip }, async 
   assert.equal(mine.data.data.savings.total, 32500.5);
   assert.equal(mine.data.data.shareDetails.total, 1500);
   assert.equal(mine.data.data.member.share_capital, 1500);
+
+  // Save clicked twice on a slow connection: the second one is deleted, and a contribution typed wrong is corrected.
+  const sharePath = (id) => `/api/members/${state.memberId}/share-contributions/${id}`;
+  const first = await admin.post(`/api/members/${state.memberId}/share-contributions`, { amount: '200', contributionDate: '2026-02-04' });
+  const twice = await admin.post(`/api/members/${state.memberId}/share-contributions`, { amount: '200', contributionDate: '2026-02-04' });
+  assert.equal(twice.data.data.total, 1900);
+  const [firstId, twiceId] = [first.data.contribution.id, twice.data.contribution.id];
+  assert.equal((await member.put(sharePath(firstId), { amount: '1', contributionDate: '2026-02-04' })).status, 403, 'office only');
+  assert.equal((await member.delete(sharePath(firstId))).status, 403);
+  const corrected = await admin.put(sharePath(firstId), { amount: '250', contributionDate: '2026-02-05', notes: 'OR 1203' });
+  assert.equal(corrected.status, 200, JSON.stringify(corrected.data));
+  assert.equal(corrected.data.data.total, 1950);
+  const fixed = corrected.data.data.contributions.find((row) => row.id === firstId);
+  assert.deepEqual([fixed.amount, fixed.contributionDate, fixed.notes, fixed.fromDues, fixed.loanNumber], [250, '2026-02-05', 'OR 1203', false, null]);
+  const noteOf = async (id) => (await pool.query(`SELECT message FROM notifications WHERE entity_type = 'share_contribution' AND entity_id = $1`, [String(id)])).rows.map((row) => row.message);
+  assert.deepEqual(await noteOf(firstId), ['A contribution of PHP 250.00 was recorded. Your total share capital is PHP 1,950.00.']);
+  assert.equal((await admin.put(sharePath(firstId), { amount: '2000000', contributionDate: '2026-02-05' })).status, 400, 'still under the 10% limit');
+  assert.equal((await noteOf(twiceId)).length, 1);
+  const removed = await admin.delete(sharePath(twiceId));
+  assert.equal(removed.status, 200, JSON.stringify(removed.data));
+  assert.equal(removed.data.data.total, 1750);
+  assert.ok(!removed.data.data.contributions.some((row) => row.id === twiceId));
+  assert.deepEqual(await noteOf(twiceId), [], 'its notification goes too');
+  assert.equal((await admin.delete(sharePath(twiceId))).status, 404, 'deleted already');
+  assert.equal((await admin.delete(`/api/members/${state.secondMemberId}/share-contributions/${firstId}`)).status, 404, 'another member\'s contribution');
+  const audits = (await pool.query(
+    `SELECT action, new_values->>'capital_change' AS change FROM audit_logs WHERE entity_type = 'share_contribution' AND entity_id = ANY($1::text[]) AND action <> 'SHARE_CONTRIBUTION_CREATED' ORDER BY id`,
+    [[String(firstId), String(twiceId)]]
+  )).rows;
+  assert.deepEqual(audits.map((row) => [row.action, row.change]), [['SHARE_CONTRIBUTION_UPDATED', '+50.00'], ['SHARE_CONTRIBUTION_DELETED', '-200.00']]);
+  const activity = (await member.get('/api/members/me/activity?category=savings&limit=50')).data.data;
+  assert.ok(activity.some((row) => row.description === 'The office corrected a share capital contribution.' && row.amount === 250), JSON.stringify(activity));
+  // Back to where the later tests expect the member.
+  assert.equal((await admin.delete(sharePath(firstId))).data.data.total, 1500);
+  assert.equal((await pool.query('SELECT share_capital::text FROM members WHERE id = $1', [state.memberId])).rows[0].share_capital, '1500.00');
 });
 
 test('savings: members with savings, history with the running balance, withdrawals', { skip }, async () => {
@@ -1041,15 +1076,23 @@ test('machinery services: dated rates, fees, payments, expenses and the PhilMech
   assert.equal(squadrone.data.service.balance, '1400.00');
   assert.equal(squadrone.data.service.memberDatabaseId, null);
 
-  const harvestBase = { machineryId: harvester.id, serviceType: 'Harvesting', serviceDate: '2026-05-05', croppingPeriod: '1st', year: 2026, totalBags: '100', bagValue: '1000' };
-  const memberHarvest = await admin.post('/api/machinery/services', { ...harvestBase, clientCategory: 'member', memberDatabaseId: galopeId, areaHa: '2' });
-  const guestHarvest = await admin.post('/api/machinery/services', { ...harvestBase, clientCategory: 'non_member', clientName: 'Rosa Reyes', kgPerBag: '50', pricePerKg: '14', bagValue: '' });
+  // A harvest is paid in hunos: bags typed in by the office, with no value of a bag and no peso fee.
+  const harvestBase = { machineryId: harvester.id, serviceType: 'Harvesting', serviceDate: '2026-05-05', croppingPeriod: '1st', year: 2026, totalBags: '100' };
+  const memberHarvest = await admin.post('/api/machinery/services', { ...harvestBase, clientCategory: 'member', memberDatabaseId: galopeId, areaHa: '2', feeBags: '10' });
+  const guestHarvest = await admin.post('/api/machinery/services', { ...harvestBase, clientCategory: 'non_member', clientName: 'Rosa Reyes', feeBags: '12', bagValue: '1000' });
   assert.equal(memberHarvest.status, 201, JSON.stringify(memberHarvest.data));
-  assert.equal(memberHarvest.data.service.feeBags, '10.00');
-  assert.equal(memberHarvest.data.service.feeAmount, '10000.00');
-  assert.equal(guestHarvest.data.service.feeBags, '12.00');
-  assert.equal(guestHarvest.data.service.bagValue, '700.00');
-  assert.equal(guestHarvest.data.service.feeAmount, '8400.00');
+  assert.deepEqual([memberHarvest.data.service.feeBags, memberHarvest.data.service.feeAmount, memberHarvest.data.service.balance, memberHarvest.data.service.paymentStatus], ['10.00', '0.00', '0.00', 'full']);
+  assert.equal(guestHarvest.status, 201, JSON.stringify(guestHarvest.data));
+  assert.deepEqual([guestHarvest.data.service.feeBags, guestHarvest.data.service.rateUsed, guestHarvest.data.service.bagValue, guestHarvest.data.service.feeAmount], ['12.00', '12.00', null, '0.00']);
+  const noHunos = await admin.post('/api/machinery/services', { ...harvestBase, clientCategory: 'non_member', clientName: 'Rosa Reyes' });
+  assert.deepEqual([noHunos.status, noHunos.data.message], [400, 'Enter the hunos, in bags.']);
+  const tooMuch = await admin.post('/api/machinery/services', { ...harvestBase, clientCategory: 'non_member', clientName: 'Rosa Reyes', feeBags: '100.5' });
+  assert.deepEqual([tooMuch.status, tooMuch.data.message], [400, 'Hunos cannot be more than the total bags harvested.']);
+  const inPesos = await admin.post('/api/machinery/services', { ...harvestBase, clientCategory: 'non_member', clientName: 'Rosa Reyes', feeBags: '12', amountPaid: '500' });
+  assert.equal(inPesos.status, 400, 'a harvest is not paid in pesos');
+  const changedFee = await admin.post('/api/machinery/services', { ...harvestBase, clientCategory: 'non_member', clientName: 'Rosa Reyes', feeBags: '12', feeAmount: '500', feeOverrideReason: 'Discount' });
+  assert.deepEqual([changedFee.status, changedFee.data.service.feeAmount, changedFee.data.service.computedFeeAmount], [201, '0.00', null], 'a harvest has no peso fee to change');
+  assert.equal((await admin.request('DELETE', `/api/machinery/services/${changedFee.data.service.id}`)).status, 200);
 
   // A changed fee needs a reason and keeps the fee from the rate.
   const tudling = { ...base, serviceType: 'Tudling', serviceDate: '2026-06-12', clientCategory: 'non_member', clientName: 'Pedro Santos', areaHa: '1', feeAmount: '1500' };
@@ -1120,22 +1163,22 @@ test('machinery services: dated rates, fees, payments, expenses and the PhilMech
   }
 });
 
-test('machinery bag sales: bags from paid harvest fees, sold at the price of the day', { skip }, async () => {
+test('machinery bag sales: bags from the hunos of harvests, sold at the price of the day', { skip }, async () => {
   assert.equal((await member.get('/api/machinery/bag-sales')).status, 403);
   const start = (await admin.get('/api/machinery/bag-sales')).data.stock;
   const bags = (value) => Number(value);
 
-  // 200 bags harvested at the member rate of 10 per 100 bags: the fee is 20 bags
-  // of PHP 900. Half of it is paid, so the cooperative has received 10 bags.
-  const harvest = await admin.post('/api/machinery/services', {
+  // 200 bags harvested with a hunos of 10 bags: the cooperative has the 10 bags from the harvest.
+  const harvestInput = {
     machineryId: 'HK-02', serviceType: 'Harvesting', serviceDate: '2026-05-20', croppingPeriod: '1st', year: 2026,
-    clientCategory: 'member', memberDatabaseId: state.memberId, totalBags: '200', bagValue: '900', areaHa: '2', amountPaid: '9000',
-  });
+    clientCategory: 'member', memberDatabaseId: state.memberId, totalBags: '200', feeBags: '10', areaHa: '2',
+  };
+  const harvest = await admin.post('/api/machinery/services', harvestInput);
   assert.equal(harvest.status, 201, JSON.stringify(harvest.data));
-  assert.deepEqual([harvest.data.service.feeBags, harvest.data.service.feeAmount], ['20.00', '18000.00']);
+  assert.deepEqual([harvest.data.service.feeBags, harvest.data.service.feeAmount], ['10.00', '0.00']);
   let stock = (await admin.get('/api/machinery/bag-sales')).data.stock;
-  assert.equal(bags(stock.received), bags(start.received) + 10, 'paid harvest fees are bags received');
-  assert.equal(bags(stock.toCollect), bags(start.toCollect) + 10, 'the unpaid part is bags still to collect');
+  assert.equal(bags(stock.received), bags(start.received) + 10, 'the hunos is bags received');
+  assert.equal(bags(stock.toCollect), bags(start.toCollect), 'nothing to collect: the hunos is taken at the harvest');
   assert.equal(bags(stock.onHand), bags(start.onHand) + 10);
 
   // Every sale has its own price per bag; amount = bags x price.
@@ -1171,14 +1214,31 @@ test('machinery bag sales: bags from paid harvest fees, sold at the price of the
   assert.equal(edited.status, 200, JSON.stringify(edited.data));
   assert.equal(bags((await admin.get('/api/machinery/bag-sales')).data.stock.onHand), 0, 'every bag on hand sold');
 
-  // Paying the rest of the harvest fee brings in the other 10 bags.
-  assert.equal((await admin.post(`/api/machinery/services/${harvest.data.service.id}/payments`, { amount: '9000', paymentDate: '2026-06-20' })).status, 201);
+  // Correcting the hunos to 20 bags brings in the other 10 bags.
+  const corrected = await admin.patch(`/api/machinery/services/${harvest.data.service.id}`, { ...harvestInput, feeBags: '20' });
+  assert.equal(corrected.status, 200, JSON.stringify(corrected.data));
   stock = (await admin.get('/api/machinery/bag-sales')).data.stock;
   assert.equal(bags(stock.onHand), 10);
   assert.equal(bags(stock.toCollect), bags(start.toCollect));
 
   assert.equal((await admin.request('DELETE', `/api/machinery/bag-sales/${second.data.sale.id}`)).status, 200);
   assert.equal((await admin.request('DELETE', `/api/machinery/bag-sales/${second.data.sale.id}`)).status, 404);
+  assert.equal(bags((await admin.get('/api/machinery/bag-sales')).data.stock.onHand), 12.5);
+
+  // A harvest recorded before the hunos was typed in (with a value of one bag)
+  // counts what was paid of its peso fee, in bags; saved again, its peso
+  // payments have to be voided first.
+  const id = harvest.data.service.id;
+  await pool.query('UPDATE machinery_services SET bag_value = 900, fee_amount = 18000 WHERE id = $1', [id]);
+  await pool.query(`INSERT INTO machinery_service_payments (service_id, amount, payment_date) VALUES ($1, 9000, '2026-06-20')`, [id]);
+  stock = (await admin.get('/api/machinery/bag-sales')).data.stock;
+  assert.equal(bags(stock.received), bags(start.received) + 10, 'PHP 9,000 paid / PHP 900 a bag');
+  assert.equal(bags(stock.toCollect), bags(start.toCollect) + 10, 'PHP 9,000 still owed / PHP 900 a bag');
+  const resaved = await admin.patch(`/api/machinery/services/${id}`, { ...harvestInput, feeBags: '20' });
+  assert.equal(resaved.status, 409);
+  assert.match(resaved.data.message, /paid in hunos \(bags\), so void those payments first/);
+  await pool.query('DELETE FROM machinery_service_payments WHERE service_id = $1', [id]);
+  assert.equal((await admin.patch(`/api/machinery/services/${id}`, { ...harvestInput, feeBags: '20' })).data.service.bagValue, null, 'saved again: paid in hunos');
   assert.equal(bags((await admin.get('/api/machinery/bag-sales')).data.stock.onHand), 12.5);
   const audited = (await pool.query(`SELECT action FROM audit_logs WHERE entity_type = 'machinery_bag_sale' ORDER BY id`)).rows.map((row) => row.action);
   assert.deepEqual([...new Set(audited)], ['MACHINERY_BAG_SALE_RECORDED', 'MACHINERY_BAG_SALE_UPDATED', 'MACHINERY_BAG_SALE_DELETED']);
@@ -1262,7 +1322,7 @@ test('machinery: the booking calendar shows which machine is free each day; a bo
   });
   assert.equal(service.status, 201, JSON.stringify(service.data));
   assert.equal(service.data.service.feeAmount, '4000.00', 'the non-member rotavator rate per hectare');
-  const wrong = await admin.post('/api/machinery/services', { machineryId: 'HK-01', croppingPeriod: '1st', year: 2026, serviceType: 'Harvesting', serviceDate: '2026-05-05', clientCategory: 'non_member', clientName: 'Mario Reyes', totalBags: '100', bagValue: '1000', rentalRequestId: office.data.request.id });
+  const wrong = await admin.post('/api/machinery/services', { machineryId: 'HK-01', croppingPeriod: '1st', year: 2026, serviceType: 'Harvesting', serviceDate: '2026-05-05', clientCategory: 'non_member', clientName: 'Mario Reyes', totalBags: '100', feeBags: '10', rentalRequestId: office.data.request.id });
   assert.equal(wrong.status, 400, 'a booking belongs to its own machine');
   assert.equal((await admin.request('DELETE', `/api/machinery/services/${service.data.service.id}`)).status, 200);
   assert.equal((await admin.patch(`/api/machinery/requests/${asked.data.request.id}`, { status: 'declined', reason: 'test cleanup' })).status, 200);
@@ -3213,6 +3273,25 @@ test('dashboard and analytics use real data', { skip }, async () => {
   assert.equal((await admin.delete(`/api/other-income/${donation.data.data.id}`)).status, 404);
   assert.equal((await pool.query(`SELECT old_values ->> 'source' AS source FROM audit_logs WHERE action = 'OTHER_INCOME_DELETED' AND entity_id = $1`, [String(donation.data.data.id)])).rows[0].source, 'Donation from the municipality', 'the audit log keeps it');
 
+  // The source choices the office keeps: the six first ones, added and removed by the office only.
+  assert.equal((await member.get('/api/other-income/sources')).status, 403, 'the office only');
+  const sourceNames = async () => (await admin.get('/api/other-income/sources')).data.data.map((row) => row.name);
+  assert.deepEqual(await sourceNames(), ['Bank interest', 'Donation', 'Grant / subsidy', 'Refund', 'Rent of hall or equipment', 'Sale of old assets']);
+  assert.equal((await admin.post('/api/other-income/sources', { name: '   ' })).status, 400, 'a name is needed');
+  const added = await admin.post('/api/other-income/sources', { name: '  Sale of  rice straw ' });
+  assert.equal(added.status, 201, JSON.stringify(added.data));
+  assert.equal(added.data.data.name, 'Sale of rice straw', 'spaces tidied');
+  assert.equal((await admin.post('/api/other-income/sources', { name: 'sale of RICE straw' })).status, 409, 'once, whatever the case');
+  assert.ok((await sourceNames()).includes('Sale of rice straw'));
+  const straw = await admin.post('/api/other-income', { receivedOn: '2026-01-06', source: 'Sale of rice straw', amount: '500' });
+  assert.equal(straw.status, 201);
+  assert.equal((await admin.delete(`/api/other-income/sources/${added.data.data.id}`)).status, 200);
+  assert.equal((await admin.delete(`/api/other-income/sources/${added.data.data.id}`)).status, 404);
+  assert.ok(!(await sourceNames()).includes('Sale of rice straw'));
+  assert.equal((await admin.get('/api/other-income')).data.data.find((row) => row.id === straw.data.data.id)?.source, 'Sale of rice straw', 'entries keep their source');
+  assert.equal((await pool.query(`SELECT COUNT(*)::int AS n FROM audit_logs WHERE action IN ('OTHER_INCOME_SOURCE_ADDED', 'OTHER_INCOME_SOURCE_REMOVED') AND entity_id = $1`, [String(added.data.data.id)])).rows[0].n, 2);
+  assert.equal((await admin.delete(`/api/other-income/${straw.data.data.id}`)).status, 200);
+
   // A member's dividend: this year's net income, less 30% statutory funds, half
   // of the surplus shared by share capital. Confidential: only the office sees it.
   const cents = (amount) => Math.round(amount * 100);
@@ -4301,6 +4380,10 @@ test('loans: restructuring after 80% paid deducts the balance from a new loan an
      WHERE l.loan_number = $1`, [created.id]
   )).rows[0];
   assert.deepEqual(releasedLoan, { cash_released: '45990.00', savings: '500.00', payment_method: 'Loan deduction', savings_ref: `${created.id}-SAV`, share: '1000.00', share_ref: `${created.id}-CBU` });
+  // The Capital Build-Up belongs to the loan, so it is not deleted on its own.
+  const cbuId = (await pool.query('SELECT capital_build_up_contribution_id AS id FROM loans WHERE loan_number = $1', [created.id])).rows[0].id;
+  const keptForLoan = await admin.delete(`/api/members/${state.memberId}/share-contributions/${cbuId}`);
+  assert.deepEqual([keptForLoan.status, keptForLoan.data.message], [409, `This contribution is the Capital Build-Up taken from loan ${created.id}, so it cannot be changed or deleted here.`]);
   const analytics = (await admin.get('/api/admin/analytics?from=2000-01-01&to=2999-12-31')).data;
   const juan = analytics.memberAnalytics.find((row) => row.databaseId === state.memberId);
   const history = juan.loanHistory.find((row) => row.id === loanId);
@@ -4758,34 +4841,35 @@ test('harvester: booked a week ahead, members first; dry and wet season shares',
   assert.equal((await admin.patch(`/api/machinery/requests/${guest.data.request.id}`, { status: 'approved' })).status, 200);
   await pool.query(`UPDATE machinery_operations SET status = 'completed' WHERE rental_request_id = $1`, [guest.data.request.id]);
 
-  // Wet season (June to November): bags per hectare, 4 for members and 5 for non-members.
-  const quote = (body) => admin.post('/api/machinery/services/quote', { machineryId: 'HK-01', serviceType: 'Harvesting', serviceDate: today, bagValue: '1000', ...body });
+  // Wet season (June to November): the rate of 4 bags a hectare for members, 5 for
+  // non-members, is kept as the rate of the day; the hunos itself is typed in.
+  const quote = (body) => admin.post('/api/machinery/services/quote', { machineryId: 'HK-01', serviceType: 'Harvesting', serviceDate: today, feeBags: '8', ...body });
   const wetDate = ['06', '07', '08', '09', '10', '11'].includes(today.slice(5, 7));
   const wet = await quote({ clientCategory: 'member', areaHa: '2', season: 'wet' });
   assert.equal(wet.status, 200, JSON.stringify(wet.data));
-  assert.deepEqual([wet.data.quote.unit, wet.data.quote.season, wet.data.quote.feeBags, wet.data.quote.feeAmount], ['bags_per_ha', 'wet', '8.00', '8000.00']);
-  const wetGuest = await quote({ clientCategory: 'non_member', areaHa: '1.5', season: 'wet' });
-  assert.deepEqual([wetGuest.data.quote.feeBags, wetGuest.data.quote.feeAmount], ['7.50', '7500.00']);
-  assert.match((await quote({ clientCategory: 'member', season: 'wet' })).data.message, /^Area \(ha\) must be/, 'the area is needed');
+  assert.deepEqual([wet.data.quote.unit, wet.data.quote.season, wet.data.quote.rateUsed, wet.data.quote.feeBags, wet.data.quote.feeAmount], ['bags_per_ha', 'wet', '4.00', '8.00', '0.00']);
+  const wetGuest = await quote({ clientCategory: 'non_member', areaHa: '1.5', season: 'wet', feeBags: '7.5' });
+  assert.deepEqual([wetGuest.data.quote.rateUsed, wetGuest.data.quote.feeBags], ['5.00', '7.50']);
+  assert.equal((await quote({ clientCategory: 'member', season: 'wet', feeBags: '' })).data.message, 'Enter the hunos, in bags.', 'the hunos is needed, not the area');
   // Dry season (December to May): 9 bags per 100 for members, 10 for non-members.
-  const dry = await quote({ clientCategory: 'member', totalBags: '150', season: 'dry' });
-  assert.deepEqual([dry.data.quote.unit, dry.data.quote.season, dry.data.quote.feeBags, dry.data.quote.feeAmount], ['per_100_bags', 'dry', '13.50', '13500.00']);
-  assert.deepEqual([(await quote({ clientCategory: 'non_member', totalBags: '150', season: 'dry' })).data.quote.feeBags], ['15.00']);
+  const dry = await quote({ clientCategory: 'member', totalBags: '150', season: 'dry', feeBags: '13.5' });
+  assert.deepEqual([dry.data.quote.unit, dry.data.quote.season, dry.data.quote.rateUsed, dry.data.quote.feeBags, dry.data.quote.feeAmount], ['per_100_bags', 'dry', '9.00', '13.50', '0.00']);
+  assert.deepEqual([(await quote({ clientCategory: 'non_member', totalBags: '150', season: 'dry' })).data.quote.rateUsed], ['10.00']);
   // Without a season the date decides.
   assert.equal((await quote({ clientCategory: 'member', areaHa: '2', totalBags: '150' })).data.quote.season, wetDate ? 'wet' : 'dry');
   assert.equal((await quote({ clientCategory: 'member', areaHa: '2', season: 'summer' })).status, 400);
 
-  // A wet-season harvest is paid in bags like any other: the bags count in the stock.
+  // A wet-season harvest is paid in hunos like any other: the bags count in the stock.
   const before = (await admin.get('/api/machinery/bag-sales')).data.stock;
   const recorded = await admin.post('/api/machinery/services', {
     machineryId: 'HK-01', serviceType: 'Harvesting', serviceDate: today, season: 'wet', croppingPeriod: '2nd', year: Number(today.slice(0, 4)),
-    clientCategory: 'member', memberDatabaseId: farmer, areaHa: '1', totalBags: '90', bagValue: '1100', amountPaid: '2200',
+    clientCategory: 'member', memberDatabaseId: farmer, areaHa: '1', totalBags: '90', feeBags: '4',
   });
   assert.equal(recorded.status, 201, JSON.stringify(recorded.data));
-  assert.deepEqual([recorded.data.service.unit, recorded.data.service.season, recorded.data.service.feeBags, recorded.data.service.feeAmount, recorded.data.service.totalBags], ['bags_per_ha', 'wet', '4.00', '4400.00', '90.00']);
+  assert.deepEqual([recorded.data.service.unit, recorded.data.service.season, recorded.data.service.feeBags, recorded.data.service.feeAmount, recorded.data.service.totalBags], ['bags_per_ha', 'wet', '4.00', '0.00', '90.00']);
   const after = (await admin.get('/api/machinery/bag-sales')).data.stock;
-  assert.equal(Number(after.received) - Number(before.received), 2);
-  assert.equal(Number(after.toCollect) - Number(before.toCollect), 2);
+  assert.equal(Number(after.received) - Number(before.received), 4);
+  assert.equal(Number(after.toCollect) - Number(before.toCollect), 0);
 
   // Seasonal rates change per season: a new wet rate ends the open wet rate only.
   const newWet = await admin.post('/api/machinery/HK-02/rates', { serviceType: 'Harvesting', unit: 'bags_per_ha', season: 'wet', memberRate: '4.5', nonMemberRate: '5.5', effectiveFrom: plus(30) });
@@ -4895,6 +4979,12 @@ test('dues: share capital and savings per meeting, absence fines, transfer fee, 
   assert.deepEqual((await pool.query(`SELECT transaction_type, amount::text FROM savings_transactions WHERE member_id = $1`, [pia])).rows, [{ transaction_type: 'deposit', amount: '50.00' }]);
   const link = (await pool.query('SELECT share_contribution_id, savings_transaction_id FROM member_dues_payments WHERE member_id = $1', [pia])).rows[0];
   assert.ok(link.share_contribution_id && link.savings_transaction_id);
+  // That share contribution belongs to the dues payment, so it is not changed or deleted on its own.
+  const duesShare = `/api/members/${pia}/share-contributions/${link.share_contribution_id}`;
+  const keptForDues = await admin.delete(duesShare);
+  assert.deepEqual([keptForDues.status, keptForDues.data.message], [409, 'This contribution was recorded with a meeting dues payment, so it cannot be changed or deleted here.']);
+  assert.equal((await admin.put(duesShare, { amount: '1', contributionDate: today })).status, 409);
+  assert.equal((await admin.get(`/api/members/${pia}`)).data.data.shareDetails.contributions[0].fromDues, true);
   assert.equal((await admin.post('/api/dues/payments', { memberId: pia, dueIds: piaDues })).status, 409, 'already paid');
   assert.match((await notes(piaLogin.userId, 'dues_paid'))[0].message, /^A payment of PHP 300\.00 for 2 dues was recorded/);
 

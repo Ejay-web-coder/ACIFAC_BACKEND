@@ -41,6 +41,8 @@ const ACTIONS = {
   SAVINGS_DEPOSIT_CREATED: ['savings', 'Savings deposit recorded'],
   SAVINGS_WITHDRAWAL_CREATED: ['savings', 'Savings withdrawal recorded'],
   SHARE_CONTRIBUTION_CREATED: ['savings', 'Share capital contribution recorded'],
+  // A deleted one is not listed: it and its entries are gone from the member's records.
+  SHARE_CONTRIBUTION_UPDATED: ['savings', 'Share capital contribution corrected'],
   // Loans & payments
   LOAN_APPLICATION_SUBMITTED: ['loans', 'Loan application submitted'],
   LOAN_APPROVED: ['loans', 'Loan application approved'],
@@ -78,12 +80,13 @@ const FRIENDLY = {
   SAVINGS_DEPOSIT_CREATED: () => 'The office recorded a deposit to your savings.',
   SAVINGS_WITHDRAWAL_CREATED: () => 'The office recorded a withdrawal from your savings.',
   SHARE_CONTRIBUTION_CREATED: () => 'The office recorded a share capital contribution.',
+  SHARE_CONTRIBUTION_UPDATED: () => 'The office corrected a share capital contribution.',
   LOAN_CREATED: () => 'Your loan was released.',
   LOAN_APPLICATION_SUBMITTED: (mine) => (mine ? 'You applied for a loan.' : 'The office sent a loan application for you.'),
   RENTAL_REQUESTED: (mine) => (mine ? 'You asked to rent a machine.' : 'The office booked a machine for you.'),
 };
 // Actions with an amount of money, shown beside the entry.
-const MONEY_ACTIONS = new Set(['PAYMENT_CREATED', 'SAVINGS_DEPOSIT_CREATED', 'SAVINGS_WITHDRAWAL_CREATED', 'SHARE_CONTRIBUTION_CREATED', 'LOAN_CREATED', 'LOAN_APPLICATION_SUBMITTED']);
+const MONEY_ACTIONS = new Set(['PAYMENT_CREATED', 'SAVINGS_DEPOSIT_CREATED', 'SAVINGS_WITHDRAWAL_CREATED', 'SHARE_CONTRIBUTION_CREATED', 'SHARE_CONTRIBUTION_UPDATED', 'LOAN_CREATED', 'LOAN_APPLICATION_SUBMITTED']);
 
 const actionsIn = (category) => Object.entries(ACTIONS).filter(([, [group]]) => group === category).map(([action]) => action);
 

@@ -34,6 +34,14 @@ export function officeDayOnOrBefore(day) {
 // The cropping a date belongs to, as on the PhilMech report (January to July is the 1st).
 export const croppingPeriodOf = (day) => (Number(day.slice(5, 7)) <= 7 ? '1st' : '2nd');
 
+// The hunos of a sample harvest, in bags, at the policy's share (the rate):
+// of the bags harvested per 100 (dry season), or per hectare (wet season). The
+// office types in the real hunos from the harvest.
+export function sampleHunos(unit, share, totalBags, areaHa) {
+  const hunos = unit === 'per_100_bags' ? (Number(totalBags) * Number(share)) / 100 : Number(areaHa) * Number(share);
+  return hunos.toFixed(2);
+}
+
 // A timestamp on `day` at `time` in the cooperative's time zone, for created_at
 // columns, so records entered "back then" are not all stamped with today.
 export const stampSql = (dayParam, time = '09:00') => `((${dayParam})::date + TIME '${time}') AT TIME ZONE '${TIME_ZONE}'`;

@@ -52,11 +52,15 @@ const memberListSelect = `
   FROM members m
   LEFT JOIN users archived_user ON archived_user.id = m.archived_by`;
 
+// fromDues and loanNumber: the contribution belongs to a meeting dues payment
+// or is a loan's Capital Build-Up, so it is not edited or deleted on its own.
 const shareContributionSelect = `
   SELECT sc.id, sc.member_id AS "memberId", sc.amount, sc.contribution_date AS "contributionDate",
          sc.payment_method AS "paymentMethod", sc.reference_number AS "referenceNumber", sc.notes,
          sc.created_at AS "createdAt", sc.updated_at AS "updatedAt", sc.recorded_by AS "recordedBy",
-         ${displayName('u')} AS "recordedByName", u.position AS "recordedByPosition"
+         ${displayName('u')} AS "recordedByName", u.position AS "recordedByPosition",
+         EXISTS (SELECT 1 FROM member_dues_payments dp WHERE dp.share_contribution_id = sc.id) AS "fromDues",
+         (SELECT l.loan_number FROM loans l WHERE l.capital_build_up_contribution_id = sc.id LIMIT 1) AS "loanNumber"
   FROM share_contributions sc
   LEFT JOIN users u ON u.id = sc.recorded_by`;
 
@@ -407,15 +411,20 @@ export async function getMyMemberData(req, res) {
 
 // Records a share-capital contribution. The member total is always
 // recomputed from share_contributions, which is the source of truth.
-async function recordContribution(req, memberId, body) {
+function readContributionAmountAndDate(body) {
   const amountCents = parseMoneyInput(body?.amount);
   const contributionDate = cleanString(body?.contributionDate ?? body?.date, 10);
-  const paymentMethod = cleanString(body?.paymentMethod ?? '', 50) || null;
-  const referenceNumber = optionalString(body?.referenceNumber ?? body?.reference, 100);
-  const notes = cleanString(body?.notes, 1000);
   if (amountCents === null) throw badRequest('Amount must be greater than zero with at most two decimals.');
   if (!isValidDateOnly(contributionDate)) throw badRequest('A valid contribution date (YYYY-MM-DD) is required.');
   if (contributionDate > todayDateOnly()) throw badRequest('Contribution date cannot be in the future.');
+  return { amountCents, contributionDate };
+}
+
+async function recordContribution(req, memberId, body) {
+  const { amountCents, contributionDate } = readContributionAmountAndDate(body);
+  const paymentMethod = cleanString(body?.paymentMethod ?? '', 50) || null;
+  const referenceNumber = optionalString(body?.referenceNumber ?? body?.reference, 100);
+  const notes = cleanString(body?.notes, 1000);
   if (paymentMethod && !CONTRIBUTION_METHODS.includes(paymentMethod)) throw badRequest(`Payment method must be one of: ${CONTRIBUTION_METHODS.join(', ')}.`);
 
   return withTransaction((client) => insertShareContribution(client, req, memberId, { amountCents, contributionDate, paymentMethod, referenceNumber, notes }));
@@ -477,6 +486,117 @@ export async function addShareContribution(req, res) {
   const result = await recordContribution(req, memberId, req.body);
   void emailMember(memberId, (recipient) => shareContributionEmail({ memberName: recipient.full_name, amount: result.contribution.amount, date: result.contribution.date, total: result.shareDetails.total, maximum: result.shareDetails.maximum }));
   return res.status(201).json({ success: true, data: result.shareDetails, contribution: result.contribution, message: 'Share contribution recorded.' });
+}
+
+// A contribution the office recorded (e.g. one saved twice when Save was
+// clicked again on a slow connection) is corrected or deleted here. One that a
+// meeting dues payment or a loan's Capital Build-Up recorded belongs to that
+// record, so it stays as it is. Locks the member and the contribution.
+async function lockEditableContribution(client, memberId, contributionId) {
+  const member = (await client.query('SELECT id, member_number, status FROM members WHERE id = $1 FOR UPDATE', [memberId])).rows[0];
+  if (!member) throw notFound('Member not found.');
+  if (member.status === 'archived') throw badRequest('Contributions of a member whose membership is terminated cannot be changed.');
+  const contribution = (await client.query(
+    `SELECT id, amount, contribution_date, payment_method, reference_number, notes FROM share_contributions WHERE id = $1 AND member_id = $2 FOR UPDATE`,
+    [contributionId, memberId]
+  )).rows[0];
+  if (!contribution) throw notFound('Share contribution not found. It may have been deleted already.');
+  const link = (await client.query(
+    `SELECT EXISTS (SELECT 1 FROM member_dues_payments WHERE share_contribution_id = $1) AS from_dues,
+            (SELECT loan_number FROM loans WHERE capital_build_up_contribution_id = $1 LIMIT 1) AS loan_number`,
+    [contributionId]
+  )).rows[0];
+  if (link.from_dues) throw conflict('This contribution was recorded with a meeting dues payment, so it cannot be changed or deleted here.');
+  if (link.loan_number) throw conflict(`This contribution is the Capital Build-Up taken from loan ${link.loan_number}, so it cannot be changed or deleted here.`);
+  return { member, contribution };
+}
+
+const contributionAudit = (row) => ({
+  amount: centsToString(toCents(row.amount)), contribution_date: row.contribution_date, payment_method: row.payment_method, reference_number: row.reference_number, notes: row.notes,
+});
+
+const memberShareCents = async (client, memberId) => toCents((await client.query('SELECT COALESCE(SUM(amount), 0) AS total FROM share_contributions WHERE member_id = $1', [memberId])).rows[0].total);
+
+// PUT /api/members/:id/share-contributions/:contributionId { amount, contributionDate, notes }
+// A larger amount must still fit under the 10% limit; a smaller one always may.
+export async function updateShareContribution(req, res) {
+  const memberId = parseId(req.params.id, 'member ID');
+  const contributionId = parseId(req.params.contributionId, 'contribution ID');
+  const { amountCents, contributionDate } = readContributionAmountAndDate(req.body);
+  const shareDetails = await withTransaction(async (client) => {
+    const { member, contribution } = await lockEditableContribution(client, memberId, contributionId);
+    const notes = req.body?.notes === undefined ? contribution.notes : cleanString(req.body.notes, 1000);
+    const oldCents = toCents(contribution.amount);
+    const currentCents = await memberShareCents(client, memberId);
+    if (amountCents > oldCents) {
+      await lockShareCapital(client);
+      const { totalCents, maxCents } = await shareCapitalLimit(client);
+      const roomCents = maxCents - currentCents;
+      if (amountCents - oldCents > roomCents) {
+        throw badRequest(`A member's share capital can't be more than ${SHARE_CAPITAL_PERCENT_CAP}% of the cooperative's total share capital (${pesosFromCents(totalCents)}), so every member can hold at most ${pesosFromCents(maxCents)}. This member has ${pesosFromCents(currentCents)}, so this contribution can be at most ${pesosFromCents(oldCents + Math.max(0, roomCents))}.`);
+      }
+    }
+    await client.query(
+      'UPDATE share_contributions SET amount = $2::numeric, contribution_date = $3, notes = $4, updated_at = NOW() WHERE id = $1',
+      [contributionId, centsToString(amountCents), contributionDate, notes]
+    );
+    const newTotalCents = currentCents - oldCents + amountCents;
+    await client.query('UPDATE members SET share_capital = $1::numeric, updated_at = NOW() WHERE id = $2', [centsToString(newTotalCents), memberId]);
+    // The member's notification of this contribution shows the corrected amount.
+    if (amountCents !== oldCents) {
+      await client.query(
+        `UPDATE notifications SET message = $2 WHERE entity_type = 'share_contribution' AND entity_id = $1`,
+        [String(contributionId), `A contribution of ${pesosFromCents(amountCents)} was recorded. Your total share capital is ${pesosFromCents(newTotalCents)}.`]
+      );
+    }
+    await createAuditLog({
+      client,
+      user: req.user,
+      action: 'SHARE_CONTRIBUTION_UPDATED',
+      module: 'Shares',
+      entityType: 'share_contribution',
+      entityId: String(contributionId),
+      description: `Corrected a share contribution of member ${member.member_number || memberId}`,
+      oldValues: { ...contributionAudit(contribution), total: centsToString(currentCents) },
+      newValues: {
+        member_id: memberId, amount: centsToString(amountCents), contribution_date: contributionDate, notes, total: centsToString(newTotalCents),
+        ...(amountCents !== oldCents ? { capital_change: capitalChange(amountCents - oldCents) } : {}),
+      },
+      ...getRequestMeta(req),
+    });
+    return getShareDetails(client, memberId);
+  });
+  return res.status(200).json({ success: true, data: shareDetails, message: 'Share contribution updated.' });
+}
+
+// DELETE /api/members/:id/share-contributions/:contributionId: recorded by
+// mistake, e.g. twice. The member's notification of it is removed too; the
+// audit log keeps what it was.
+export async function deleteShareContribution(req, res) {
+  const memberId = parseId(req.params.id, 'member ID');
+  const contributionId = parseId(req.params.contributionId, 'contribution ID');
+  const shareDetails = await withTransaction(async (client) => {
+    const { member, contribution } = await lockEditableContribution(client, memberId, contributionId);
+    const oldTotalCents = await memberShareCents(client, memberId);
+    await client.query('DELETE FROM share_contributions WHERE id = $1', [contributionId]);
+    const newTotalCents = oldTotalCents - toCents(contribution.amount);
+    await client.query('UPDATE members SET share_capital = $1::numeric, updated_at = NOW() WHERE id = $2', [centsToString(newTotalCents), memberId]);
+    const removed = await client.query(`DELETE FROM notifications WHERE entity_type = 'share_contribution' AND entity_id = $1`, [String(contributionId)]);
+    await createAuditLog({
+      client,
+      user: req.user,
+      action: 'SHARE_CONTRIBUTION_DELETED',
+      module: 'Shares',
+      entityType: 'share_contribution',
+      entityId: String(contributionId),
+      description: `Deleted a share contribution of member ${member.member_number || memberId}`,
+      oldValues: { ...contributionAudit(contribution), total: centsToString(oldTotalCents) },
+      newValues: { member_id: memberId, capital_change: capitalChange(-toCents(contribution.amount)), total: centsToString(newTotalCents), notifications_removed: removed.rowCount },
+      ...getRequestMeta(req),
+    });
+    return getShareDetails(client, memberId);
+  });
+  return res.status(200).json({ success: true, data: shareDetails, message: 'Share contribution deleted.' });
 }
 
 export const SAVINGS_METHODS = ['Cash', 'Deposit', 'GCash', 'Maya', 'Bank Transfer', 'Check', 'Other'];
