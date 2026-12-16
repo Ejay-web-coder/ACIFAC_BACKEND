@@ -350,9 +350,14 @@ export async function deleteService(req, res) {
   await withTransaction(async (client) => {
     const before = (await client.query(`${serviceSelect} WHERE s.id = $1 FOR UPDATE OF s`, [id])).rows[0];
     if (!before) throw notFound('Service not found.');
-    if (toCents(before.amountPaid) > 0) throw conflict('This service has payments. Void its payments first so the collections stay on record.');
+    // A service with payments can be deleted too: its payments go with it (ON DELETE
+    // CASCADE), so the collections leave the capital; the audit entry keeps them.
+    const payments = (await client.query('SELECT id, amount, payment_date, notes FROM machinery_service_payments WHERE service_id = $1 ORDER BY payment_date, id', [id])).rows;
+    const paidCents = payments.reduce((sum, payment) => sum + toCents(payment.amount), 0);
     await client.query('DELETE FROM machinery_services WHERE id = $1', [id]);
-    await createAuditLog({ client, user: req.user, action: 'MACHINERY_SERVICE_DELETED', module: 'Machinery', entityType: 'machinery_service', entityId: String(id), description: `Deleted ${before.serviceType} service for ${before.clientName}`, oldValues: auditService(before), ...getRequestMeta(req) });
+    await createAuditLog({ client, user: req.user, action: 'MACHINERY_SERVICE_DELETED', module: 'Machinery', entityType: 'machinery_service', entityId: String(id),
+      description: `Deleted ${before.serviceType} service for ${before.clientName}${payments.length ? ` with its ${payments.length} payment(s)` : ''}`, oldValues: auditService(before),
+      ...(payments.length ? { newValues: { capital_change: capitalChange(-paidCents), payments_removed: payments }, details: paymentAuditClient(before) } : {}), ...getRequestMeta(req) });
   });
   return res.json({ success: true, message: 'Service deleted.' });
 }
