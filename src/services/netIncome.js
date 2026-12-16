@@ -8,8 +8,8 @@ import { centsToString, toCents } from '../utils/money.js';
 //   Kadiwa Store       net sales (sales less the expenses entered with each sale)
 //   Machinery          rental fees of rentals that have started (a rental also
 //                      recorded as a service counts once, as the service) + service
-//                      fees collected + other income - machinery expenses, as in
-//                      the PhilMech cash flow
+//                      fees collected + harvest bags (hunos) sold under Bag
+//                      Sales, by sale date + other income - machinery expenses
 //   Loans & Payments   interest and late penalties collected (principal repaid
 //                      is not income)
 //   Others             membership fees written on the members' forms (paid,
@@ -30,6 +30,8 @@ const NET_INCOME_SQL = `
         AND NOT EXISTS (SELECT 1 FROM machinery_services s WHERE s.rental_request_id = mo.rental_request_id)) AS "rentalFees",
     (SELECT COALESCE(SUM(amount), 0) FROM machinery_service_payments
       WHERE ($1::date IS NULL OR payment_date >= $1::date) AND ($2::date IS NULL OR payment_date <= $2::date)) AS "serviceFees",
+    (SELECT COALESCE(SUM(amount), 0) FROM machinery_bag_sales
+      WHERE ($1::date IS NULL OR sale_date >= $1::date) AND ($2::date IS NULL OR sale_date <= $2::date)) AS "bagSales",
     (SELECT COALESCE(SUM(other_income), 0) FROM machinery_period_balances
       WHERE ($1::date IS NULL OR year >= EXTRACT(YEAR FROM $1::date)) AND ($2::date IS NULL OR year <= EXTRACT(YEAR FROM $2::date))) AS "otherIncome",
     (SELECT COALESCE(SUM(amount), 0) FROM machinery_expenses
@@ -55,7 +57,7 @@ const NET_INCOME_SQL = `
 export async function netIncomeCents({ from = null, to = null } = {}, db = { query }) {
   const row = (await db.query(NET_INCOME_SQL, [from, to])).rows[0];
   const kadiwa = toCents(row.kadiwa);
-  const machinery = toCents(row.rentalFees) + toCents(row.serviceFees) + toCents(row.otherIncome) - toCents(row.expenses);
+  const machinery = toCents(row.rentalFees) + toCents(row.serviceFees) + toCents(row.bagSales) + toCents(row.otherIncome) - toCents(row.expenses);
   const loans = toCents(row.loanInterest) + toCents(row.loanPenalties);
   const others = { membershipFees: toCents(row.membershipFees), duesFines: toCents(row.duesFines), recorded: toCents(row.recordedOther) };
   const othersTotal = others.membershipFees + others.duesFines + others.recorded;

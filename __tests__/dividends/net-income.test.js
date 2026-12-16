@@ -2,7 +2,7 @@ import { jest, describe, test, expect } from '@jest/globals';
 import { centsToNumber, netIncomeCents } from '../../src/services/netIncome.js';
 
 // A database stand-in that returns the income of each module for the period.
-const incomeOf = (row) => ({ query: jest.fn(async () => ({ rows: [{ kadiwa: '0', rentalFees: '0', serviceFees: '0', otherIncome: '0', expenses: '0', loanInterest: '0', membershipFees: '0', duesFines: '0', recordedOther: '0', ...row }] })) });
+const incomeOf = (row) => ({ query: jest.fn(async () => ({ rows: [{ kadiwa: '0', rentalFees: '0', serviceFees: '0', bagSales: '0', otherIncome: '0', expenses: '0', loanInterest: '0', membershipFees: '0', duesFines: '0', recordedOther: '0', ...row }] })) });
 
 describe('Cooperative net income (netIncomeCents)', () => {
   test('adds Kadiwa net sales, machinery income less its expenses, and loan interest', async () => {
@@ -32,6 +32,12 @@ describe('Cooperative net income (netIncomeCents)', () => {
     expect(sql).toContain("d.kind IN ('absence_fine', 'transfer_fee')");
     expect(sql).toContain("additional_info ->> 'membershipFee'");
     expect(sql).toContain('FROM other_income');
+  });
+
+  test('machinery: the harvest bags sold under Bag Sales count as machinery income, by sale date', async () => {
+    const db = incomeOf({ serviceFees: '1000.00', bagSales: '45000.00', expenses: '30000.00' });
+    await expect(netIncomeCents({}, db)).resolves.toEqual({ total: 1600000, parts: { kadiwa: 0, machinery: 1600000, loans: 0, others: 0 }, others: { membershipFees: 0, duesFines: 0, recorded: 0 } });
+    expect(db.query.mock.calls[0][0]).toContain('FROM machinery_bag_sales');
   });
 
   test('edge case: machinery expenses above its income give a negative machinery part', async () => {

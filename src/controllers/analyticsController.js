@@ -320,7 +320,7 @@ export async function getAnalytics(req, res) {
 // GET /api/admin/analytics/revenue?granularity=day|month|year&to=YYYY-MM-DD
 // Net income over time, one line per module, as the Dashboard's net income
 // counts it: Kadiwa net sales (by sale date), machinery net income (rentals by
-// start date, service fees by payment date, other income, less expenses by
+// start date, service fees by payment date, bag sales by sale date, other income, less expenses by
 // expense date) and loan interest (by payment date). Every day, month or year
 // of the window is listed (0 without income), the window ending at `to` (today
 // at the latest): the last 30 days, the last 12 months or the last 5 years.
@@ -345,7 +345,7 @@ export async function getRevenueTrend(req, res) {
        FROM kadiwa_sales ks, bounds b WHERE ks.sale_date BETWEEN b.first_day AND b.last_day AND ks.status = 'completed' GROUP BY 1
      ), machinery AS (
        -- As net income counts it (services/netIncome.js): rentals that have started (one also
-       -- recorded as a service counts once, as the service), service fees collected, other
+       -- recorded as a service counts once, as the service), service fees collected, bag sales, other
        -- income, less machinery expenses. Other income is entered per cropping and year,
        -- without a date: it is placed at the first month of its cropping's report (January
        -- if none), kept inside the window when its year is, as net income counts it by year.
@@ -357,6 +357,9 @@ export async function getRevenueTrend(req, res) {
          UNION ALL
          SELECT DATE_TRUNC($1, p.payment_date)::date, p.amount
          FROM machinery_service_payments p, bounds b WHERE p.payment_date BETWEEN b.first_day AND b.last_day
+         UNION ALL
+         SELECT DATE_TRUNC($1, bs.sale_date)::date, bs.amount
+         FROM machinery_bag_sales bs, bounds b WHERE bs.sale_date BETWEEN b.first_day AND b.last_day
          UNION ALL
          SELECT DATE_TRUNC($1, LEAST(GREATEST(MAKE_DATE(pb.year, COALESCE(f.from_month, 1), 1), b.first_day), b.last_day))::date, pb.other_income
          FROM machinery_period_balances pb CROSS JOIN bounds b
@@ -542,7 +545,7 @@ export async function getDashboard(req, res) {
       // as share capital, savings deposits, loan payments and business income,
       // and goes out as savings withdrawals, loans released and expenses:
       //   Share Capital  contributions          Savings  deposits - withdrawals
-      //   Loans          payments - released    Machinery  fees collected + other income - expenses
+      //   Loans          payments - released    Machinery  fees collected + bag sales + other income - expenses
       //   Kadiwa Store   net sales (sales - expenses - cost of goods)
       //   Others         membership fees, absence fines and transfer fees collected, other income recorded
       // Every one of these is recorded in the audit log with its capital_change.

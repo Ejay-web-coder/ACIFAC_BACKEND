@@ -643,7 +643,7 @@ export async function createBagSale(req, res) {
       [input.saleDate, fromScaled(input.bags, 2), input.kilograms, input.amount, input.buyer, input.notes, currentUserId(req), input.crop]
     )).rows[0].id;
     const row = (await client.query(`${bagSaleSelect} WHERE b.id = $1`, [id])).rows[0];
-    await createAuditLog({ client, user: req.user, action: 'MACHINERY_BAG_SALE_RECORDED', module: 'Machinery', entityType: 'machinery_bag_sale', entityId: String(id), description: `Sold ${bagsText(input.bags)} (${Number(input.kilograms).toLocaleString('en-PH', { maximumFractionDigits: 2 })} kg) of ${cropGoods(input.crop)}${input.buyer ? ` to ${input.buyer}` : ''} for ₱${Number(input.amount).toLocaleString('en-PH', { minimumFractionDigits: 2 })}`, newValues: auditBagSale(row), ...getRequestMeta(req) });
+    await createAuditLog({ client, user: req.user, action: 'MACHINERY_BAG_SALE_RECORDED', module: 'Machinery', entityType: 'machinery_bag_sale', entityId: String(id), description: `Sold ${bagsText(input.bags)} (${Number(input.kilograms).toLocaleString('en-PH', { maximumFractionDigits: 2 })} kg) of ${cropGoods(input.crop)}${input.buyer ? ` to ${input.buyer}` : ''} for ₱${Number(input.amount).toLocaleString('en-PH', { minimumFractionDigits: 2 })}`, newValues: { ...auditBagSale(row), capital_change: capitalChange(toCents(row.amount)) }, ...getRequestMeta(req) });
     return row;
   });
   return res.status(201).json({ success: true, sale });
@@ -661,7 +661,7 @@ export async function updateBagSale(req, res) {
       [id, input.saleDate, fromScaled(input.bags, 2), input.kilograms, input.amount, input.buyer, input.notes, input.crop]
     );
     const row = (await client.query(`${bagSaleSelect} WHERE b.id = $1`, [id])).rows[0];
-    await createAuditLog({ client, user: req.user, action: 'MACHINERY_BAG_SALE_UPDATED', module: 'Machinery', entityType: 'machinery_bag_sale', entityId: String(id), description: `Updated the sale of ${bagsText(input.bags)} of ${cropGoods(input.crop)}${input.buyer ? ` to ${input.buyer}` : ''}`, oldValues: auditBagSale(before), newValues: auditBagSale(row), ...getRequestMeta(req) });
+    await createAuditLog({ client, user: req.user, action: 'MACHINERY_BAG_SALE_UPDATED', module: 'Machinery', entityType: 'machinery_bag_sale', entityId: String(id), description: `Updated the sale of ${bagsText(input.bags)} of ${cropGoods(input.crop)}${input.buyer ? ` to ${input.buyer}` : ''}`, oldValues: auditBagSale(before), newValues: { ...auditBagSale(row), capital_change: capitalChange(toCents(row.amount) - toCents(before.amount)) }, ...getRequestMeta(req) });
     return row;
   });
   return res.json({ success: true, sale });
@@ -673,7 +673,7 @@ export async function deleteBagSale(req, res) {
     const before = (await client.query(`${bagSaleSelect} WHERE b.id = $1 FOR UPDATE OF b`, [id])).rows[0];
     if (!before) throw notFound('Bag sale not found.');
     await client.query('DELETE FROM machinery_bag_sales WHERE id = $1', [id]);
-    await createAuditLog({ client, user: req.user, action: 'MACHINERY_BAG_SALE_DELETED', module: 'Machinery', entityType: 'machinery_bag_sale', entityId: String(id), description: `Deleted the sale of ${bagsText(toScaled(before.bags, 2, 'Bags'))} of ${cropGoods(before.crop)} of ${formatDateOnly(before.saleDate)}`, oldValues: auditBagSale(before), ...getRequestMeta(req) });
+    await createAuditLog({ client, user: req.user, action: 'MACHINERY_BAG_SALE_DELETED', module: 'Machinery', entityType: 'machinery_bag_sale', entityId: String(id), description: `Deleted the sale of ${bagsText(toScaled(before.bags, 2, 'Bags'))} of ${cropGoods(before.crop)} of ${formatDateOnly(before.saleDate)}`, oldValues: auditBagSale(before), newValues: { capital_change: capitalChange(-toCents(before.amount)) }, ...getRequestMeta(req) });
   });
   return res.json({ success: true, message: 'Bag sale deleted.' });
 }
