@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import { encryptPayload, fromBase64Url, generateVapidKeys, isAllowedPushEndpoint, isValidVapidKeyPair, toBase64Url, vapidAuthorization } from '../src/services/webPush.js';
 import { computeServiceFee, findRateForDate, seasonForDate } from '../src/services/machineryFees.js';
 import { ageOn, membershipAgeError, restoreBlockedReason } from '../src/services/membershipRules.js';
-import { DUES, meetingDueKinds, meetingDuesMessage } from '../src/services/dues.js';
+import { DUES, FINE_RATES, fineKindOf, meetingDueKinds, meetingDuesMessage } from '../src/services/dues.js';
 import { pushPayload } from '../src/services/pushService.js';
 
 test('web push: encryption matches the example of RFC 8291 (Appendix A)', () => {
@@ -117,7 +117,10 @@ test('membership: a member who resigned cannot be restored, except the same day'
 });
 
 test('dues: what a meeting charges, and what the member is told', () => {
-  assert.deepEqual([DUES.share_capital.cents, DUES.savings.cents, DUES.absence_fine.cents, DUES.transfer_fee.cents], [25000, 5000, 25000, 50000]);
+  assert.deepEqual([DUES.share_capital.cents, DUES.savings.cents, DUES.absence_fine.cents, DUES.transfer_fee.cents], [25000, 5000, 40000, 50000]);
+  assert.deepEqual([FINE_RATES.absence_fine.cents, FINE_RATES.assembly_absence_fine.cents], [40000, 100000]);
+  assert.equal(fineKindOf({ general_assembly: true }), 'assembly_absence_fine');
+  assert.equal(fineKindOf({ general_assembly: false }), 'absence_fine');
   assert.deepEqual(meetingDueKinds('present'), ['share_capital', 'savings']);
   assert.deepEqual(meetingDueKinds('late'), ['share_capital', 'savings']);
   assert.deepEqual(meetingDueKinds('excused'), ['share_capital', 'savings'], 'a valid reason: no fine');

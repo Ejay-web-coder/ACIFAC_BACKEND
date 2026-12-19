@@ -41,6 +41,20 @@ describe('What members are told about an activity (activityNotice, activityEmail
     expect(activityNotice(activity({ category: 'education_training', attendee_scope: 'selected' }), 'created').note).toBe('You are one of the members who must attend.');
   });
 
+  test('a meeting names its absence fine: the meeting fine, or the General Assembly fine', () => {
+    const fines = { absence_fine: 40000, assembly_absence_fine: 100000 };
+    expect(activityNotice(activity(), 'created', fines).message).toContain('missing it without a valid reason has a PHP 400 fine.');
+    expect(activityNotice(activity({ general_assembly: true }), 'created', fines).message).toContain('missing the General Assembly without a valid reason has a PHP 1,000 fine.');
+    // The fines the office starts with, when none are given.
+    expect(activityNotice(activity({ general_assembly: true }), 'created').message).toContain('PHP 1,000 fine');
+  });
+
+  test('edge case: a fine set to 0 is not mentioned, and other activities have none', () => {
+    const notice = activityNotice(activity(), 'created', { absence_fine: 0, assembly_absence_fine: 100000 });
+    expect(notice.message).toMatch(/Bring PHP 250 for share capital and PHP 50 for savings\.$/);
+    expect(activityNotice(activity({ category: 'education_training' }), 'created').message).not.toContain('fine');
+  });
+
   test('activities on a past date, or no longer scheduled, are not announced', () => {
     expect(activityNotice(activity({ activity_date: day(-1) }), 'created')).toBeNull();
     expect(activityNotice(activity({ activity_date: day(-1) }), 'cancelled')).toBeNull();

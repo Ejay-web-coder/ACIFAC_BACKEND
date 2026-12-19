@@ -1,6 +1,6 @@
 import { query } from '../config/db.js';
 import { SQL_TODAY } from '../config/env.js';
-import { centsToString } from '../utils/money.js';
+import { centsToString, toCents } from '../utils/money.js';
 import { formatDateOnly } from '../utils/dates.js';
 import { emailNotifiedUsers } from './memberEmails.js';
 import { duesReminderEmail } from './emailTemplates.js';
@@ -9,14 +9,44 @@ import { duesReminderEmail } from './emailTemplates.js';
 // amount it was charged, so a later change here never changes old dues.
 //   "Magbayad ng 250 every meeting para sa share capital subscription at 50
 //    pesos para sa savings."
-//   "Ang hindi pagdalo ng pagpupulong ng walang valid reason ay may penalty na 250."
 //   "Kung maglilipat ng pagiging kasapi, may 500 pesos transfer fee."
+// The absence fine (missing a meeting without a valid reason) is set by the
+// office under Attendance > Fines (dues_rates): FINE_RATES are the amounts
+// it starts at and falls back to.
 export const DUES = {
   share_capital: { label: 'Share capital', cents: 25000, meeting: true },
   savings: { label: 'Savings', cents: 5000, meeting: true },
-  absence_fine: { label: 'Absence fine', cents: 25000, meeting: true },
+  absence_fine: { label: 'Absence fine', cents: 40000, meeting: true },
   transfer_fee: { label: 'Transfer fee', cents: 50000, meeting: false },
 };
+export const FINE_RATES = {
+  absence_fine: { label: 'Absence fine (meeting)', cents: 40000 },
+  assembly_absence_fine: { label: 'Absence fine (General Assembly)', cents: 100000 },
+};
+export const FINE_KINDS = Object.keys(FINE_RATES);
+// The most a fine may be set to, in pesos (dues_rates.amount has the same limit).
+export const MAX_FINE_PESOS = 100000;
+
+/** The absence fines the office set, in centavos: { absence_fine, assembly_absence_fine, updatedAt, updatedBy }. */
+export async function loadFineRates(db = { query }) {
+  const rows = (await db.query(
+    `SELECT r.kind, r.amount, r.updated_at, u.username FROM dues_rates r LEFT JOIN users u ON u.id = r.updated_by`
+  )).rows;
+  const rates = Object.fromEntries(FINE_KINDS.map((kind) => [kind, FINE_RATES[kind].cents]));
+  let updatedAt = null;
+  let updatedBy = null;
+  for (const row of rows) {
+    if (!FINE_RATES[row.kind]) continue;
+    rates[row.kind] = toCents(row.amount);
+    if (!updatedAt || new Date(row.updated_at) > new Date(updatedAt)) { updatedAt = row.updated_at; updatedBy = row.username ?? null; }
+  }
+  return { ...rates, updatedAt, updatedBy };
+}
+
+/** The fine kind of a meeting: the General Assembly fine or the meeting fine. */
+export const fineKindOf = (activity) => (activity?.general_assembly ?? activity?.generalAssembly ? 'assembly_absence_fine' : 'absence_fine');
+/** The label of the fine due charged at a meeting. */
+export const fineLabelOf = (activity) => (fineKindOf(activity) === 'assembly_absence_fine' ? 'General Assembly absence fine' : 'Absence fine');
 export const DUE_KINDS = Object.keys(DUES);
 // Dues are paid in cash only, at the office.
 export const DUES_PAYMENT_METHOD = 'Cash';
@@ -52,9 +82,16 @@ export function meetingDuesMessage(title, date, added) {
 // reported. Safe to run again. Members are notified of what changed.
 // Returns { members, added, removedFines, keptFines }.
 export async function syncMeetingDues(client, activityId, userId, { first = false } = {}) {
-  const activity = (await client.query(`SELECT id, title, activity_date, category FROM activities WHERE id = $1`, [activityId])).rows[0];
+  const activity = (await client.query(`SELECT id, title, activity_date, category, general_assembly, absence_fine FROM activities WHERE id = $1`, [activityId])).rows[0];
   if (!activity || activity.category !== 'meeting') return { members: 0, added: 0, removedFines: 0, keptFines: 0 };
-  const kinds = Object.entries(DUES).filter(([, due]) => due.meeting);
+  // The meeting's fine: the one fixed when its dues were first added, or the office's rate now.
+  const fineCents = activity.absence_fine !== null && activity.absence_fine !== undefined
+    ? toCents(activity.absence_fine)
+    : (await loadFineRates(client))[fineKindOf(activity)];
+  // A fine set to nothing is not charged.
+  const kinds = Object.entries(DUES)
+    .filter(([kind, due]) => due.meeting && (kind !== 'absence_fine' || fineCents > 0))
+    .map(([kind, due]) => [kind, kind === 'absence_fine' ? { label: fineLabelOf(activity), cents: fineCents } : due]);
   const added = (await client.query(
     `INSERT INTO member_dues (member_id, kind, amount, due_date, activity_id, description, created_by)
      SELECT r.member_id, k.kind, k.amount, $2::date, $1, k.label || ': ' || $3, $4
@@ -78,7 +115,7 @@ export async function syncMeetingDues(client, activityId, userId, { first = fals
      WHERE d.activity_id = $1 AND d.kind = 'absence_fine' AND (d.payment_id IS NOT NULL OR d.waived_at IS NOT NULL) AND r.attendance_status <> 'absent'`,
     [activity.id]
   )).rows[0].count;
-  await client.query('UPDATE activities SET dues_charged_at = COALESCE(dues_charged_at, NOW()) WHERE id = $1', [activity.id]);
+  await client.query('UPDATE activities SET dues_charged_at = COALESCE(dues_charged_at, NOW()), absence_fine = COALESCE(absence_fine, $2) WHERE id = $1', [activity.id, centsToString(fineCents)]);
 
   // One notification per member: the dues added, or the fine taken off.
   const byMember = new Map();
@@ -124,6 +161,62 @@ export async function syncMeetingDues(client, activityId, userId, { first = fals
     );
   }
   return { members: new Set(added.map((row) => Number(row.member_id))).size, added: added.length, removedFines: removed.length, keptFines: kept };
+}
+
+// A meeting whose dues were added was ticked or unticked as a General
+// Assembly: its fine becomes the office's rate for what it is now, and the
+// absence fines not paid or waived change to it (members are told). Fines
+// already paid or waived stay as they are and are counted in `kept`. Members
+// recorded absent with no fine (it was 0 when the dues were added) get one.
+// Returns { fineCents, changed, added, kept }.
+export async function repriceMeetingFines(client, activityId) {
+  const activity = (await client.query(`SELECT id, title, activity_date, category, general_assembly, dues_charged_at FROM activities WHERE id = $1`, [activityId])).rows[0];
+  if (!activity || activity.category !== 'meeting' || !activity.dues_charged_at) return { fineCents: null, changed: 0, added: 0, kept: 0 };
+  const fineCents = (await loadFineRates(client))[fineKindOf(activity)];
+  await client.query('UPDATE activities SET absence_fine = $2 WHERE id = $1', [activity.id, centsToString(fineCents)]);
+  const label = `${fineLabelOf(activity)}: ${activity.title}`.slice(0, 300);
+  // A fine of nothing removes the unpaid fines; otherwise they take the new amount.
+  const changed = fineCents > 0
+    ? (await client.query(
+      `UPDATE member_dues SET amount = $2, description = $3, updated_at = NOW()
+        WHERE activity_id = $1 AND kind = 'absence_fine' AND payment_id IS NULL AND waived_at IS NULL AND amount <> $2
+        RETURNING member_id, amount`,
+      [activity.id, centsToString(fineCents), label]
+    )).rows
+    : (await client.query(
+      `DELETE FROM member_dues WHERE activity_id = $1 AND kind = 'absence_fine' AND payment_id IS NULL AND waived_at IS NULL RETURNING member_id, amount`,
+      [activity.id]
+    )).rows;
+  const added = fineCents > 0
+    ? (await client.query(
+      `INSERT INTO member_dues (member_id, kind, amount, due_date, activity_id, description)
+       SELECT r.member_id, 'absence_fine', $2, $3::date, $1, $4
+       FROM activity_attendance r JOIN members m ON m.id = r.member_id AND m.status <> 'archived'
+       WHERE r.activity_id = $1 AND r.attendance_status = 'absent'
+       ON CONFLICT (activity_id, member_id, kind) WHERE activity_id IS NOT NULL DO NOTHING
+       RETURNING member_id, amount`,
+      [activity.id, centsToString(fineCents), activity.activity_date, label]
+    )).rows
+    : [];
+  const kept = (await client.query(
+    `SELECT COUNT(*)::int AS count FROM member_dues WHERE activity_id = $1 AND kind = 'absence_fine' AND (payment_id IS NOT NULL OR waived_at IS NOT NULL) AND amount <> $2`,
+    [activity.id, centsToString(fineCents)]
+  )).rows[0].count;
+  if (changed.length || added.length) {
+    const what = activity.general_assembly ? 'a General Assembly' : 'a regular meeting, not a General Assembly';
+    const message = fineCents > 0
+      ? `"${activity.title}" on ${formatDateOnly(activity.activity_date)} is now recorded as ${what}, so your absence fine is now ${pesos(fineCents)}. Please pay at the ACIFAC office.`
+      : `"${activity.title}" on ${formatDateOnly(activity.activity_date)} is now recorded as ${what}, which has no absence fine, so your fine was taken off.`;
+    await client.query(
+      `INSERT INTO notifications (user_id, type, title, message, severity, link, entity_type, entity_id, dedupe_key)
+       SELECT u.id, 'dues_charged', LEFT($2, 200), $3, 'info', '/member/dues', 'activity', $1::text, $4 || '-' || u.id
+       FROM unnest($5::int[]) AS x(member_id)
+       JOIN users u ON u.member_id = x.member_id AND u.account_status = 'ACTIVE'
+       ON CONFLICT (user_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING`,
+      [activity.id, `Absence fine changed: ${activity.title}`, message, `dues-fine-repriced-${activity.id}-${Date.now()}`, [...new Set([...changed, ...added].map((row) => Number(row.member_id)))]]
+    );
+  }
+  return { fineCents, changed: changed.length, added: added.length, kept };
 }
 
 // Once a month, each member with dues unpaid for at least a week is reminded

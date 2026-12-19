@@ -7,12 +7,14 @@ import {
   getActivity,
   getActivityHistory,
   getAttendanceDashboard,
+  getFines,
   getMemberParticipation,
   getParticipationReport,
   listActivities,
   listActivityMembers,
   listAttendanceRecords,
   saveAttendance,
+  saveFines,
   scanCheckIn,
   updateActivity,
 } from '../controllers/attendanceController.js';
@@ -37,5 +39,8 @@ router.get('/activities/:id/history', getActivityHistory);
 router.get('/records', listAttendanceRecords);
 router.get('/reports/participation', getParticipationReport);
 router.get('/members/:memberId', getMemberParticipation);
+// The absence fines (meeting and General Assembly) the office sets.
+router.get('/fines', getFines);
+router.put('/fines', saveFines);
 
 export default router;

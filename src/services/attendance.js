@@ -49,8 +49,11 @@ export function validateActivityInput(body, { today, existing = null, hasRecords
     status: cleanString(body?.status, 20) || existing?.status || 'scheduled',
     cancellationReason: cleanString(body?.cancellationReason, 500),
     attendeeScope: cleanString(body?.attendeeScope, 10) || existing?.attendee_scope || 'all',
+    // A General Assembly (meetings only): its absence fine is the General Assembly fine.
+    generalAssembly: body?.generalAssembly === undefined || body?.generalAssembly === null ? Boolean(existing?.general_assembly) : body.generalAssembly === true || body.generalAssembly === 'true',
     memberIds: null,
   };
+  if (values.category !== 'meeting') values.generalAssembly = false;
   if (body?.memberIds !== undefined && body?.memberIds !== null) {
     if (!Array.isArray(body.memberIds)) errors.push('The members who must attend are not a list.');
     else {

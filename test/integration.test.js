@@ -4958,7 +4958,7 @@ test('dues: share capital and savings per meeting, absence fines, transfer fee, 
   const announced = await notes(piaLogin.userId, 'activity_created');
   assert.equal(announced.length, 1);
   assert.equal(announced[0].title, 'New meeting: Upcoming Assembly');
-  assert.match(announced[0].message, /8:00 AM to 10:00 AM at ACIFAC Hall\. You are one of the members who must attend\. Bring PHP 250 for share capital and PHP 50 for savings; missing it without a valid reason has a PHP 250 fine\.$/);
+  assert.match(announced[0].message, /8:00 AM to 10:00 AM at ACIFAC Hall\. You are one of the members who must attend\. Bring PHP 250 for share capital and PHP 50 for savings; missing it without a valid reason has a PHP 400 fine\.$/);
   assert.equal(announced[0].link, '/member/attendance');
   assert.equal((await notes(state.memberUserId, 'activity_created')).filter((row) => row.title.includes('Upcoming Assembly')).length, 0, 'members not chosen are not told');
   const moved = await admin.put(`/api/attendance/activities/${upcoming.data.data.id}`, { ...meeting, title: 'Upcoming Assembly', activityDate: nextWeek, venue: 'Barangay Hall' });
@@ -4972,7 +4972,7 @@ test('dues: share capital and savings per meeting, absence fines, transfer fee, 
   assert.equal((await notes(piaLogin.userId, 'activity_created')).length, 1);
 
   // Finalizing the meeting adds PHP 250 share capital and PHP 50 savings for each member on the list,
-  // and the PHP 250 fine for those absent without a valid reason ("excused" is a valid reason).
+  // and the PHP 400 fine for those absent without a valid reason ("excused" is a valid reason).
   const id = past.data.data.id;
   const save = (records, reason) => admin.request('PUT', `/api/attendance/activities/${id}/attendance`, { body: { records, reason } });
   assert.equal((await save([{ memberId: pia, status: 'present' }, { memberId: rex, status: 'excused', remarks: 'Sick' }])).status, 200);
@@ -4981,7 +4981,7 @@ test('dues: share capital and savings per meeting, absence fines, transfer fee, 
   assert.equal(finalized.data.message, 'Attendance finalized. 1 unmarked member was recorded absent. Meeting dues were added for 3 members.');
   const duesOf = async (memberId) => (await pool.query('SELECT id, kind, amount::text, due_date::text, payment_id, waived_at FROM member_dues WHERE member_id = $1 ORDER BY kind, id', [memberId])).rows;
   assert.deepEqual((await duesOf(pia)).map((due) => [due.kind, due.amount, due.due_date]), [['savings', '50.00', twoWeeksAgo], ['share_capital', '250.00', twoWeeksAgo]]);
-  assert.deepEqual((await duesOf(quin)).map((due) => [due.kind, due.amount]), [['absence_fine', '250.00'], ['savings', '50.00'], ['share_capital', '250.00']]);
+  assert.deepEqual((await duesOf(quin)).map((due) => [due.kind, due.amount]), [['absence_fine', '400.00'], ['savings', '50.00'], ['share_capital', '250.00']]);
   assert.deepEqual((await duesOf(rex)).map((due) => due.kind), ['savings', 'share_capital']);
   const charged = await notes(piaLogin.userId, 'dues_charged');
   assert.deepEqual([charged[0].title, charged[0].link], ['Meeting dues: Dues Test Meeting', '/member/dues']);
@@ -4993,13 +4993,13 @@ test('dues: share capital and savings per meeting, absence fines, transfer fee, 
   assert.match(corrected.data.message, /1 due was added\. 1 absence fine was removed\.$/);
   assert.ok(!(await duesOf(quin)).some((due) => due.kind === 'absence_fine'));
   assert.ok((await duesOf(rex)).some((due) => due.kind === 'absence_fine'));
-  assert.match((await notes(rexLogin.userId, 'dues_charged')).at(-1).message, /corrected to absent without a valid reason, so a PHP 250\.00 fine was added/);
+  assert.match((await notes(rexLogin.userId, 'dues_charged')).at(-1).message, /corrected to absent without a valid reason, so a PHP 400\.00 fine was added/);
 
   // The office's list: what each member owes, most first.
   const list = await admin.get('/api/dues?search=DUE-00');
   assert.equal(list.status, 200, JSON.stringify(list.data));
   assert.deepEqual(list.data.data.map((row) => [row.memberNumber, row.unpaid, row.unpaidShareCapital, row.unpaidSavings, row.unpaidFines]), [
-    ['DUE-003', 550, 250, 50, 250], ['DUE-001', 300, 250, 50, 0], ['DUE-002', 300, 250, 50, 0],
+    ['DUE-003', 700, 250, 50, 400], ['DUE-001', 300, 250, 50, 0], ['DUE-002', 300, 250, 50, 0],
   ]);
   assert.equal(list.data.rates.share_capital.amount, 250);
   assert.equal((await piaLogin.client.get('/api/dues')).status, 403, 'members see only their own dues');
@@ -5035,7 +5035,7 @@ test('dues: share capital and savings per meeting, absence fines, transfer fee, 
   assert.equal((await admin.patch(`/api/dues/${rexFine}/waive`, { reason: '' })).status, 400);
   const waived = await admin.patch(`/api/dues/${rexFine}/waive`, { reason: 'Board excused: flooded road' });
   assert.equal(waived.status, 200, JSON.stringify(waived.data));
-  assert.deepEqual([waived.data.summary.unpaid, waived.data.summary.waived], [300, 250]);
+  assert.deepEqual([waived.data.summary.unpaid, waived.data.summary.waived], [300, 400]);
   assert.equal((await admin.patch(`/api/dues/${rexFine}/waive`, { reason: 'again' })).status, 409);
   assert.equal((await admin.post('/api/dues/transfer-fee', { memberId: quin })).status, 400, 'who it is transferred to');
   const fee = await admin.post('/api/dues/transfer-fee', { memberId: quin, transferTo: 'Rosa Bayad (daughter)' });
@@ -5064,7 +5064,7 @@ test('dues: share capital and savings per meeting, absence fines, transfer fee, 
   await refreshDuesReminders();
   const reminders = await notes(rexLogin.userId, 'dues_reminder');
   assert.equal(reminders.length, 1);
-  assert.match(reminders[0].message, /^You have 5 unpaid dues totalling PHP 850\.00, the oldest from .+\. Please pay at the ACIFAC office\.$/);
+  assert.match(reminders[0].message, /^You have 5 unpaid dues totalling PHP 1,000\.00, the oldest from .+\. Please pay at the ACIFAC office\.$/);
   await waitForMail((mail) => mail.to === 'rex.dues@example.com' && mail.subject === 'ACIFAC: unpaid dues');
   assert.equal((await notes(piaLogin.userId, 'dues_reminder')).length, 1, 'Pia owes the older meeting\'s dues');
 
@@ -5072,6 +5072,111 @@ test('dues: share capital and savings per meeting, absence fines, transfer fee, 
   await assert.rejects(pool.query(`INSERT INTO member_dues (member_id, kind, amount, due_date) VALUES ($1, 'share_capital', 250, $2)`, [pia, today]), /member_dues_meeting_kinds/);
   await assert.rejects(pool.query(`UPDATE member_dues SET waived_at = NOW(), waive_reason = ' ' WHERE id = $1`, [piaDues[1]]), /member_dues_/);
   await assert.rejects(pool.query(`INSERT INTO member_dues (member_id, kind, amount, due_date, activity_id) VALUES ($1, 'savings', 50, $2, $3)`, [pia, today, id]), (error) => error.code === '23505');
+});
+
+test('absence fines: PHP 400 for a meeting and PHP 1,000 for a General Assembly, set by the office; ticking General Assembly after the dues changes the unpaid fines', { skip }, async () => {
+  const { todayDateOnly } = await import('../src/utils/dates.js');
+  const shift = (days) => new Date(Date.parse(`${todayDateOnly()}T00:00:00Z`) + days * 86400000).toISOString().slice(0, 10);
+  const addMember = async (number, first) => (await pool.query(
+    `INSERT INTO members (member_number, first_name, last_name, email, phone, address, membership_date, share_capital, status)
+     VALUES ($1, $2, 'Multa', NULL, '09170000000', 'Purok 5', '2020-01-01', 0, 'active') RETURNING id`,
+    [number, first]
+  )).rows[0].id;
+  const [ana, ben, cai] = [await addMember('FINE-001', 'Ana'), await addMember('FINE-002', 'Ben'), await addMember('FINE-003', 'Cai')];
+  const meeting = { title: 'Fines Monthly Meeting', category: 'meeting', startTime: '08:00', endTime: '10:00', venue: 'ACIFAC Hall', attendeeScope: 'selected', memberIds: [ana, ben, cai] };
+  const fineOf = async (activityId, memberId) => (await pool.query(
+    `SELECT id, amount::text, description FROM member_dues WHERE activity_id = $1 AND member_id = $2 AND kind = 'absence_fine'`, [activityId, memberId]
+  )).rows[0] ?? null;
+  const create = async (body) => {
+    const response = await admin.post('/api/attendance/activities', body);
+    assert.equal(response.status, 201, JSON.stringify(response.data));
+    return response.data.data;
+  };
+  const save = (id, records, reason) => admin.request('PUT', `/api/attendance/activities/${id}/attendance`, { body: { records, reason } });
+  const finalize = async (id) => assert.equal((await admin.post(`/api/attendance/activities/${id}/finalize`)).status, 200);
+
+  // The fines the office starts with; the Dues page shows both.
+  const start = await admin.get('/api/attendance/fines');
+  assert.deepEqual([start.status, start.data.data.absenceFine, start.data.data.assemblyFine], [200, 400, 1000]);
+  const rates = (await admin.get('/api/dues/meetings')).data.rates;
+  assert.deepEqual([rates.absence_fine.amount, rates.assembly_absence_fine.amount], [400, 1000]);
+
+  // Only a meeting can be a General Assembly.
+  assert.equal((await create({ ...meeting, title: 'Fines Training', category: 'education_training', generalAssembly: true, activityDate: shift(-3) })).generalAssembly, false);
+
+  // A meeting: those absent without a valid reason are fined PHP 400.
+  const regular = await create({ ...meeting, activityDate: shift(-3) });
+  assert.deepEqual([regular.generalAssembly, regular.absenceFine], [false, 400]);
+  assert.equal((await save(regular.id, [{ memberId: ana, status: 'present' }])).status, 200);
+  await finalize(regular.id);
+  assert.equal(await fineOf(regular.id, ana), null);
+  assert.equal((await fineOf(regular.id, ben)).amount, '400.00');
+
+  // A General Assembly: PHP 1,000.
+  const assembly = await create({ ...meeting, title: 'Fines General Assembly', generalAssembly: true, activityDate: shift(-2) });
+  assert.deepEqual([assembly.generalAssembly, assembly.absenceFine], [true, 1000]);
+  assert.equal((await save(assembly.id, [{ memberId: ana, status: 'present' }])).status, 200);
+  await finalize(assembly.id);
+  assert.deepEqual(await fineOf(assembly.id, ben).then((due) => [due.amount, due.description]), ['1000.00', 'General Assembly absence fine: Fines General Assembly']);
+
+  // The office changes the fines (0 to 100,000 pesos).
+  for (const bad of [{ absenceFine: '-1', assemblyFine: 1000 }, { absenceFine: 'abc', assemblyFine: 1000 }, { absenceFine: 400, assemblyFine: 100001 }, { absenceFine: 400 }]) {
+    assert.equal((await admin.put('/api/attendance/fines', bad)).status, 400, JSON.stringify(bad));
+  }
+  const changed = await admin.put('/api/attendance/fines', { absenceFine: '500', assemblyFine: 1500 });
+  assert.equal(changed.status, 200, JSON.stringify(changed.data));
+  assert.deepEqual([changed.data.data.absenceFine, changed.data.data.assemblyFine, changed.data.data.updatedBy], [500, 1500, 'testadmin']);
+  assert.equal((await admin.put('/api/attendance/fines', { absenceFine: 500, assemblyFine: '1500.00' })).data.message, 'Nothing changed: the fines were already these amounts.');
+  const audit = (await pool.query(`SELECT old_values, new_values FROM audit_logs WHERE action = 'ABSENCE_FINES_CHANGED' ORDER BY id`)).rows;
+  assert.equal(audit.length, 1);
+  assert.deepEqual([audit[0].old_values.absence_fine, audit[0].new_values.assembly_absence_fine], ['400.00', '1500.00']);
+
+  // A meeting already charged keeps its fine: a correction there charges PHP 400 like the others got.
+  assert.equal((await save(regular.id, [{ memberId: ana, status: 'absent' }], 'Left before the roll call')).status, 200);
+  assert.equal((await fineOf(regular.id, ana)).amount, '400.00');
+  assert.equal((await admin.get(`/api/attendance/activities/${regular.id}`)).data.data.absenceFine, 400);
+  // A meeting finalized now charges the new fine.
+  const later = await create({ ...meeting, title: 'Fines Later Meeting', activityDate: shift(-1) });
+  assert.equal(later.absenceFine, 500);
+  await finalize(later.id);
+  assert.equal((await fineOf(later.id, ben)).amount, '500.00');
+
+  // Unticking General Assembly on the charged assembly: unpaid fines become the meeting fine now (PHP 500);
+  // a fine waived before is kept as it was.
+  const caiFine = await fineOf(assembly.id, cai);
+  assert.equal((await admin.patch(`/api/dues/${caiFine.id}/waive`, { reason: 'Board excused: hospital' })).status, 200);
+  const edit = (generalAssembly) => admin.put(`/api/attendance/activities/${assembly.id}`, { ...meeting, title: 'Fines General Assembly', activityDate: shift(-2), generalAssembly });
+  const unticked = await edit(false);
+  assert.equal(unticked.status, 200, JSON.stringify(unticked.data));
+  assert.equal(unticked.data.message, 'Activity updated. 1 unpaid absence fine is now PHP 500. 1 fine was already paid or waived and kept its amount; adjust it under Dues.');
+  assert.deepEqual([unticked.data.data.generalAssembly, unticked.data.data.absenceFine], [false, 500]);
+  assert.deepEqual(await fineOf(assembly.id, ben).then((due) => [due.amount, due.description]), ['500.00', 'Absence fine: Fines General Assembly']);
+  assert.equal((await fineOf(assembly.id, cai)).amount, '1000.00');
+  const benUser = (await pool.query(`INSERT INTO users (member_id, username, email, password_hash, role, account_status) VALUES ($1, 'ben.multa', NULL, 'x', 'MEMBER', 'ACTIVE') RETURNING id`, [ben])).rows[0].id;
+  // Ticked again: the General Assembly fine now (PHP 1,500); Ben is told.
+  const ticked = await edit(true);
+  assert.equal(ticked.status, 200, JSON.stringify(ticked.data));
+  assert.equal((await fineOf(assembly.id, ben)).amount, '1500.00');
+  const told = (await pool.query(`SELECT title, message FROM notifications WHERE user_id = $1 AND title LIKE 'Absence fine changed%'`, [benUser])).rows;
+  assert.equal(told.length, 1);
+  assert.match(told[0].message, /is now recorded as a General Assembly, so your absence fine is now PHP 1,500\.00\./);
+  // Changing other details leaves the fines alone.
+  assert.equal((await admin.put(`/api/attendance/activities/${assembly.id}`, { ...meeting, title: 'Fines General Assembly', activityDate: shift(-2), venue: 'Barangay Hall' })).data.message, 'Activity updated.');
+
+  // A fine of 0 is not charged; share capital and savings still are.
+  assert.equal((await admin.put('/api/attendance/fines', { absenceFine: 0, assemblyFine: 1000 })).status, 200);
+  const free = await create({ ...meeting, title: 'Fines Free Meeting', activityDate: shift(-1) });
+  assert.equal(free.absenceFine, 0);
+  await finalize(free.id);
+  assert.equal(await fineOf(free.id, ben), null);
+  assert.equal((await pool.query(`SELECT COUNT(*)::int AS count FROM member_dues WHERE activity_id = $1`, [free.id])).rows[0].count, 6);
+  // Ticked as a General Assembly afterwards: the members recorded absent get its fine.
+  const promoted = await admin.put(`/api/attendance/activities/${free.id}`, { ...meeting, title: 'Fines Free Meeting', activityDate: shift(-1), generalAssembly: true });
+  assert.equal(promoted.data.message, 'Activity updated. 3 absence fines were added at PHP 1,000.');
+  assert.equal((await fineOf(free.id, ben)).amount, '1000.00');
+  // Only meetings can be General Assemblies, in the database too.
+  await assert.rejects(pool.query(`UPDATE activities SET general_assembly = TRUE WHERE id = $1`, [(await create({ ...meeting, title: 'Fines Outreach', category: 'community_development', activityDate: shift(-1) })).id]), /activities_assembly_is_meeting/);
+  assert.equal((await admin.put('/api/attendance/fines', { absenceFine: 400, assemblyFine: 1000 })).status, 200);
 });
 
 test('phone notifications: a browser subscribes, each notification is pushed once, browsers that are gone are dropped', { skip }, async () => {
@@ -5649,7 +5754,7 @@ test('member ID cards: a random code in the QR, printing, reissue, lookup by sca
   assert.equal(finalized.status, 200, JSON.stringify(finalized.data));
   assert.equal(finalized.data.data.markedAbsent, 1);
   const duesOf = async (memberId) => (await pool.query('SELECT kind, amount FROM member_dues WHERE activity_id = $1 AND member_id = $2 ORDER BY kind', [id, memberId])).rows.map((row) => `${row.kind} ${row.amount}`);
-  assert.deepEqual(await duesOf(kai.id), ['absence_fine 250.00', 'savings 50.00', 'share_capital 250.00']);
+  assert.deepEqual(await duesOf(kai.id), ['absence_fine 400.00', 'savings 50.00', 'share_capital 250.00']);
   assert.deepEqual(await duesOf(ivy.id), ['savings 50.00', 'share_capital 250.00']);
   const closed = await scan(code);
   assert.deepEqual([closed.status, closed.data.message], [409, 'Attendance for this activity is final, so check-in is closed. Correct a record in the attendance list instead.']);

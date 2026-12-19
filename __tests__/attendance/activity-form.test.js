@@ -40,6 +40,18 @@ describe('Activity form (validateActivityInput: new activities)', () => {
     expect(check({ ...meeting, activityDate: '2026-11-10', status: 'completed' }).errors).toEqual([]);
   });
 
+  test('a meeting may be a General Assembly; other activities never are', () => {
+    expect(check({ ...meeting, generalAssembly: true }).values.generalAssembly).toBe(true);
+    expect(check(meeting).values.generalAssembly).toBe(false);
+    expect(check({ ...meeting, category: 'education_training', generalAssembly: true }).values.generalAssembly).toBe(false);
+  });
+
+  test('an edit that leaves General Assembly out keeps what the activity had', () => {
+    const existing = { status: 'scheduled', attendee_scope: 'all', activity_date: '2026-11-20', general_assembly: true };
+    expect(check(meeting, { existing }).values.generalAssembly).toBe(true);
+    expect(check({ ...meeting, generalAssembly: false }, { existing }).values.generalAssembly).toBe(false);
+  });
+
   test('edge case: a new activity cannot be created already cancelled', () => {
     expect(check({ ...meeting, status: 'cancelled', cancellationReason: 'Typhoon' }).errors)
       .toEqual(['A new activity is scheduled or completed. Cancel it later from its details if it does not take place.']);

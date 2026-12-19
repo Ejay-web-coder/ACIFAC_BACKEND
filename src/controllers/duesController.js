@@ -4,7 +4,7 @@ import { formatDateOnly, isValidDateOnly, todayDateOnly } from '../utils/dates.j
 import { badRequest, cleanString, conflict, currentUserId, getRequestMeta, notFound, optionalString, paginationMeta, parseId, parsePagination } from '../utils/http.js';
 import { centsToString, toCents } from '../utils/money.js';
 import { notifyMember } from '../services/notificationService.js';
-import { DUES, DUES_PAYMENT_METHOD, syncMeetingDues } from '../services/dues.js';
+import { DUES, DUES_PAYMENT_METHOD, FINE_RATES, loadFineRates, syncMeetingDues } from '../services/dues.js';
 import { insertSavingsDeposit, insertShareContribution } from './memberController.js';
 import { displayName } from '../utils/people.js';
 
@@ -50,7 +50,15 @@ const totalsColumns = `
 const MONEY_FIELDS = ['amount', 'charged', 'paid', 'waived', 'unpaid', 'unpaidShareCapital', 'unpaidSavings', 'unpaidFines', 'unpaidFees'];
 const numbers = (row) => Object.fromEntries(Object.entries(row).map(([key, value]) => [key, MONEY_FIELDS.includes(key) && value !== null ? Number(value) : value]));
 
-const RATES = Object.fromEntries(Object.entries(DUES).map(([kind, due]) => [kind, { label: due.label, amount: Number(centsToString(due.cents)) }]));
+// The dues as the pages show them, with the absence fines the office set
+// (meeting, and General Assembly as assembly_absence_fine).
+async function currentRates() {
+  const fines = await loadFineRates();
+  const rates = Object.fromEntries(Object.entries(DUES).map(([kind, due]) => [kind, { label: due.label, amount: Number(centsToString(due.cents)) }]));
+  rates.absence_fine.amount = Number(centsToString(fines.absence_fine));
+  rates.assembly_absence_fine = { label: FINE_RATES.assembly_absence_fine.label, amount: Number(centsToString(fines.assembly_absence_fine)) };
+  return rates;
+}
 
 async function memberDues(memberId) {
   const [dues, payments, totals] = await Promise.all([
@@ -58,7 +66,7 @@ async function memberDues(memberId) {
     query(`${paymentSelect} WHERE p.member_id = $1 ORDER BY p.payment_date DESC, p.id DESC LIMIT 200`, [memberId]),
     query(`SELECT ${totalsColumns} FROM member_dues d WHERE d.member_id = $1`, [memberId]),
   ]);
-  return { summary: numbers(totals.rows[0]), dues: dues.rows.map(numbers), payments: payments.rows.map(numbers), rates: RATES };
+  return { summary: numbers(totals.rows[0]), dues: dues.rows.map(numbers), payments: payments.rows.map(numbers), rates: await currentRates() };
 }
 
 // GET /api/dues/me: the signed-in member's own dues and payments.
@@ -98,7 +106,7 @@ export async function listMemberDues(req, res) {
     query(`SELECT COUNT(*)::int AS total FROM (${grouped}) g`, params),
     query(`SELECT ${totalsColumns}, COUNT(DISTINCT d.member_id) FILTER (WHERE ${UNPAID})::int AS "membersOwing" FROM member_dues d`),
   ]);
-  return res.json({ success: true, data: rows.rows.map(numbers), totals: numbers(totals.rows[0]), rates: RATES, pagination: paginationMeta(page, limit, count.rows[0].total) });
+  return res.json({ success: true, data: rows.rows.map(numbers), totals: numbers(totals.rows[0]), rates: await currentRates(), pagination: paginationMeta(page, limit, count.rows[0].total) });
 }
 
 // GET /api/dues/members/:id
@@ -265,7 +273,7 @@ export async function listDuesMeetings(req, res) {
      WHERE a.category = 'meeting' AND a.status = 'completed' AND a.attendance_finalized_at IS NOT NULL
      ORDER BY a.activity_date DESC, a.id DESC LIMIT 50`
   )).rows;
-  return res.json({ success: true, data: rows.map((row) => ({ ...row, charged: Number(row.charged), unpaid: Number(row.unpaid) })), rates: RATES });
+  return res.json({ success: true, data: rows.map((row) => ({ ...row, charged: Number(row.charged), unpaid: Number(row.unpaid) })), rates: await currentRates() });
 }
 
 // POST /api/dues/meetings/:id/charge: adds the dues of a meeting whose

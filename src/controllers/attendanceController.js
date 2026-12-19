@@ -7,9 +7,9 @@ import {
   ACTIVITY_CATEGORIES, ACTIVITY_STATUSES, ATTENDANCE_STATUSES, ATTENDED_STATUSES, attendanceRate, parseAttendanceRecords, summarizeParticipation,
   validateActivityInput,
 } from '../services/attendance.js';
-import { DUES, syncMeetingDues } from '../services/dues.js';
+import { DUES, FINE_KINDS, FINE_RATES, MAX_FINE_PESOS, fineKindOf, loadFineRates, repriceMeetingFines, syncMeetingDues } from '../services/dues.js';
 import { checkInStatus, parseIdCardCode } from '../services/idCards.js';
-import { centsToString } from '../utils/money.js';
+import { centsToString, parseMoneyInput } from '../utils/money.js';
 import { isEmailConfigured } from '../services/emailService.js';
 import { activityEmail } from '../services/emailTemplates.js';
 import { emailMembersInBulk } from '../services/memberEmails.js';
@@ -20,13 +20,16 @@ function clockText(value) {
   const [hours, minutes] = String(value).slice(0, 5).split(':').map(Number);
   return `${((hours + 11) % 12) + 1}:${String(minutes).padStart(2, '0')} ${hours < 12 ? 'AM' : 'PM'}`;
 }
-const duePesos = (kind) => `PHP ${Number(centsToString(DUES[kind].cents)).toLocaleString('en-PH')}`;
+const pesosText = (cents) => `PHP ${Number(centsToString(cents)).toLocaleString('en-PH')}`;
+const duePesos = (kind) => pesosText(DUES[kind].cents);
+const DEFAULT_FINES = Object.fromEntries(FINE_KINDS.map((kind) => [kind, FINE_RATES[kind].cents]));
 
 // What the members who must attend an upcoming activity are told when it is
 // created, changed or cancelled, or null when it is not announced: activities
 // on a past date (recorded after they took place), and ones no longer
-// scheduled unless the news is that they were cancelled.
-export function activityNotice(activity, change) {
+// scheduled unless the news is that they were cancelled. `fines` are the
+// office's absence fines in centavos (loadFineRates).
+export function activityNotice(activity, change, fines = DEFAULT_FINES) {
   const date = String(activity.activity_date).slice(0, 10);
   if (date < todayDateOnly() || (change !== 'cancelled' && activity.status !== 'scheduled')) return null;
   const meeting = activity.category === 'meeting';
@@ -34,7 +37,10 @@ export function activityNotice(activity, change) {
   const when = `${formatDateOnly(date)}, ${clockText(activity.start_time)} to ${clockText(activity.end_time)}`;
   const selected = activity.attendee_scope === 'selected';
   const who = selected ? 'You are one of the members who must attend.' : 'All members must attend.';
-  const bring = meeting ? `Bring ${duePesos('share_capital')} for share capital and ${duePesos('savings')} for savings; missing it without a valid reason has a ${duePesos('absence_fine')} fine.` : '';
+  const fineCents = meeting ? fines[fineKindOf(activity)] ?? 0 : 0;
+  const assembly = meeting && fineKindOf(activity) === 'assembly_absence_fine';
+  const fine = fineCents > 0 ? `; missing ${assembly ? 'the General Assembly' : 'it'} without a valid reason has a ${pesosText(fineCents)} fine` : '';
+  const bring = meeting ? `Bring ${duePesos('share_capital')} for share capital and ${duePesos('savings')} for savings${fine}.` : '';
   const notice = {
     created: { title: `New ${noun}: ${activity.title}`, message: `${when} at ${activity.venue}. ${who}${bring ? ` ${bring}` : ''}`, severity: 'info' },
     changed: { title: `${meeting ? 'Meeting' : 'Activity'} changed: ${activity.title}`, message: `It is now on ${when} at ${activity.venue}.`, severity: 'warning' },
@@ -46,7 +52,7 @@ export function activityNotice(activity, change) {
 // Tells the members who must attend (notification and phone), in the
 // transaction. Returns the notice, for emailActivityMembers after the commit.
 async function notifyActivityMembers(client, activity, change) {
-  const notice = activityNotice(activity, change);
+  const notice = activityNotice(activity, change, activity.category === 'meeting' && change === 'created' ? await loadFineRates(client) : DEFAULT_FINES);
   if (!notice) return null;
   await client.query(
     `INSERT INTO notifications (user_id, type, title, message, severity, link, entity_type, entity_id, dedupe_key)
@@ -101,7 +107,11 @@ const mustAttend = (scope, activity, date) => `(${eligibleOn(date)} AND ${invite
 const activitySelect = `
   SELECT a.id, a.title, a.category, a.activity_date AS "activityDate",
          TO_CHAR(a.start_time, 'HH24:MI') AS "startTime", TO_CHAR(a.end_time, 'HH24:MI') AS "endTime",
-         a.venue, a.description, a.organizer, a.status, a.attendee_scope AS "attendeeScope",
+         a.venue, a.description, a.organizer, a.status, a.attendee_scope AS "attendeeScope", a.general_assembly AS "generalAssembly",
+         -- The absence fine of a meeting: the one charged, or the office's rate until its dues are added.
+         CASE WHEN a.category = 'meeting' THEN COALESCE(a.absence_fine,
+           (SELECT dr.amount FROM dues_rates dr WHERE dr.kind = CASE WHEN a.general_assembly THEN 'assembly_absence_fine' ELSE 'absence_fine' END)) END AS "absenceFine",
+         (a.dues_charged_at IS NOT NULL) AS "duesCharged",
          (SELECT COUNT(*) FROM activity_invitees i WHERE i.activity_id = a.id)::int AS "inviteeCount",
          a.attendance_finalized_at AS "finalizedAt", fu.username AS "finalizedBy",
          a.cancelled_at AS "cancelledAt", a.cancellation_reason AS "cancellationReason",
@@ -128,6 +138,7 @@ function presentActivity(row) {
   const final = Boolean(row.finalizedAt);
   return {
     ...row,
+    absenceFine: row.absenceFine === null || row.absenceFine === undefined ? null : Number(row.absenceFine),
     categoryLabel: ACTIVITY_CATEGORIES[row.category] || row.category,
     attended,
     final,
@@ -280,7 +291,7 @@ export async function getActivity(req, res) {
 const activityAuditValues = (row) => ({
   title: row.title, category: row.category, activity_date: row.activity_date, start_time: String(row.start_time).slice(0, 5), end_time: String(row.end_time).slice(0, 5),
   venue: row.venue, description: row.description, organizer: row.organizer, status: row.status, cancellation_reason: row.cancellation_reason ?? null,
-  attendee_scope: row.attendee_scope,
+  attendee_scope: row.attendee_scope, general_assembly: Boolean(row.general_assembly),
 });
 
 // Replaces the members an activity is mandatory for (selected members only);
@@ -306,14 +317,14 @@ export async function createActivity(req, res) {
   const userId = currentUserId(req);
   const created = await withTransaction(async (client) => {
     const row = (await client.query(
-      `INSERT INTO activities (title, category, activity_date, start_time, end_time, venue, description, organizer, status, attendee_scope, created_by, updated_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11) RETURNING *`,
-      [values.title, values.category, values.activityDate, values.startTime, values.endTime, values.venue, values.description, values.organizer, values.status, values.attendeeScope, userId]
+      `INSERT INTO activities (title, category, activity_date, start_time, end_time, venue, description, organizer, status, attendee_scope, general_assembly, created_by, updated_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $12, $11, $11) RETURNING *`,
+      [values.title, values.category, values.activityDate, values.startTime, values.endTime, values.venue, values.description, values.organizer, values.status, values.attendeeScope, userId, values.generalAssembly]
     )).rows[0];
     const invitees = await saveInvitees(client, row.id, values.attendeeScope, values.memberIds);
     await createAuditLog({
       client, user: req.user, action: 'ACTIVITY_CREATED', module: MODULE, entityType: 'activity', entityId: String(row.id),
-      description: `Created the ${ACTIVITY_CATEGORIES[row.category].toLowerCase()} activity "${row.title}" on ${formatDateOnly(row.activity_date)}, mandatory for ${scopeText(values.attendeeScope, invitees)}`,
+      description: `Created the ${row.general_assembly ? 'General Assembly' : ACTIVITY_CATEGORIES[row.category].toLowerCase()} activity "${row.title}" on ${formatDateOnly(row.activity_date)}, mandatory for ${scopeText(values.attendeeScope, invitees)}`,
       newValues: { ...activityAuditValues(row), invitees }, ...getRequestMeta(req),
     });
     return { id: row.id, row, notice: await notifyActivityMembers(client, row, 'created') };
@@ -328,7 +339,7 @@ export async function createActivity(req, res) {
 export async function updateActivity(req, res) {
   const id = parseId(req.params.id, 'activity ID');
   const userId = currentUserId(req);
-  const { updated, notice } = await withTransaction(async (client) => {
+  const { updated, notice, fines } = await withTransaction(async (client) => {
     const existing = await lockActivity(client, id);
     const hasRecords = (await client.query('SELECT EXISTS (SELECT 1 FROM activity_attendance WHERE activity_id = $1) AS has', [id])).rows[0].has;
     const { errors, values } = validateActivityInput(req.body, { today: todayDateOnly(), existing, hasRecords });
@@ -342,30 +353,38 @@ export async function updateActivity(req, res) {
     const restoring = values.status !== 'cancelled' && existing.status === 'cancelled';
     const updated = (await client.query(
       `UPDATE activities
-          SET title = $2, category = $3, activity_date = $4, start_time = $5, end_time = $6, venue = $7, description = $8, organizer = $9, status = $10::varchar, attendee_scope = $13,
+          SET title = $2, category = $3, activity_date = $4, start_time = $5, end_time = $6, venue = $7, description = $8, organizer = $9, status = $10::varchar, attendee_scope = $13, general_assembly = $14,
               cancelled_at = CASE WHEN $10::varchar = 'cancelled' THEN COALESCE(cancelled_at, NOW()) END,
               cancelled_by = CASE WHEN $10::varchar = 'cancelled' THEN CASE WHEN cancelled_at IS NULL THEN $11 ELSE cancelled_by END END,
               cancellation_reason = CASE WHEN $10::varchar = 'cancelled' THEN COALESCE(NULLIF($12, ''), cancellation_reason) END,
               updated_by = $11, updated_at = NOW()
         WHERE id = $1
         RETURNING *`,
-      [id, values.title, values.category, values.activityDate, values.startTime, values.endTime, values.venue, values.description, values.organizer, values.status, userId, values.cancellationReason, values.attendeeScope]
+      [id, values.title, values.category, values.activityDate, values.startTime, values.endTime, values.venue, values.description, values.organizer, values.status, userId, values.cancellationReason, values.attendeeScope, values.generalAssembly]
     )).rows[0];
     const invitees = await saveInvitees(client, id, values.attendeeScope, values.memberIds);
+    // A meeting whose dues were added, ticked or unticked as a General Assembly: its unpaid fines change.
+    const fines = Boolean(existing.general_assembly) !== Boolean(updated.general_assembly) ? await repriceMeetingFines(client, id) : null;
     const action = cancelling ? 'ACTIVITY_CANCELLED' : restoring ? 'ACTIVITY_RESTORED' : 'ACTIVITY_UPDATED';
     const verb = cancelling ? 'Cancelled' : restoring ? 'Restored' : 'Updated';
     await createAuditLog({
       client, user: req.user, action, module: MODULE, entityType: 'activity', entityId: String(id),
       description: `${verb} the activity "${updated.title}" on ${formatDateOnly(updated.activity_date)}`,
-      oldValues: { ...activityAuditValues(existing), invitees: before.length }, newValues: { ...activityAuditValues(updated), invitees }, ...getRequestMeta(req),
+      oldValues: { ...activityAuditValues(existing), invitees: before.length }, newValues: { ...activityAuditValues(updated), invitees },
+      ...(fines?.fineCents !== null && fines?.fineCents !== undefined ? { details: { absence_fine: centsToString(fines.fineCents), fines_changed: fines.changed, fines_added: fines.added, fines_kept: fines.kept } } : {}),
+      ...getRequestMeta(req),
     });
     // Members are told when it is cancelled, or when its day, time or place changes.
     const moved = ['activity_date', 'start_time', 'end_time', 'venue'].some((key) => String(existing[key]) !== String(updated[key]));
     const change = cancelling ? 'cancelled' : restoring || moved ? 'changed' : null;
-    return { updated, notice: change ? await notifyActivityMembers(client, updated, change) : null };
+    return { updated, fines, notice: change ? await notifyActivityMembers(client, updated, change) : null };
   });
   emailActivityMembers(updated, notice);
-  return res.json({ success: true, message: 'Activity updated.', data: await loadActivity(id) });
+  const fineNote = !fines || fines.fineCents === null ? ''
+    : [fines.changed && ` ${fines.changed} unpaid absence ${fines.changed === 1 ? 'fine is' : 'fines are'} now ${pesosText(fines.fineCents)}.`,
+      fines.added && ` ${fines.added} absence ${fines.added === 1 ? 'fine was' : 'fines were'} added at ${pesosText(fines.fineCents)}.`,
+      fines.kept && ` ${fines.kept} ${fines.kept === 1 ? 'fine was' : 'fines were'} already paid or waived and kept ${fines.kept === 1 ? 'its' : 'their'} amount; adjust ${fines.kept === 1 ? 'it' : 'them'} under Dues.`].filter(Boolean).join('');
+  return res.json({ success: true, message: `Activity updated.${fineNote}`, data: await loadActivity(id) });
 }
 
 // PATCH /api/attendance/activities/:id/cancel { reason }
@@ -831,4 +850,57 @@ export async function getMyAttendance(req, res) {
   const memberId = Number(req.user?.member_id);
   if (!Number.isInteger(memberId) || memberId <= 0) throw notFound('No member record is linked to this account.');
   return res.json({ success: true, data: await participationProfile(memberId) });
+}
+
+// GET /api/attendance/fines: the absence fines the office set (pesos).
+export async function getFines(req, res) {
+  const rates = await loadFineRates();
+  return res.json({ success: true, data: presentFines(rates) });
+}
+
+const presentFines = (rates) => ({
+  absenceFine: Number(centsToString(rates.absence_fine)),
+  assemblyFine: Number(centsToString(rates.assembly_absence_fine)),
+  updatedAt: rates.updatedAt,
+  updatedBy: rates.updatedBy,
+  max: MAX_FINE_PESOS,
+});
+
+// PUT /api/attendance/fines { absenceFine, assemblyFine }: the fine for missing
+// a meeting, and a General Assembly, without a valid reason; 0 for none. New
+// fines are charged at these amounts; fines already charged keep theirs, and
+// so does every meeting whose dues were added.
+export async function saveFines(req, res) {
+  const fields = { absence_fine: ['absenceFine', 'meeting'], assembly_absence_fine: ['assemblyFine', 'General Assembly'] };
+  const cents = {};
+  for (const [kind, [field, name]] of Object.entries(fields)) {
+    const value = parseMoneyInput(req.body?.[field], { allowZero: true, max: MAX_FINE_PESOS });
+    if (value === null) throw badRequest(`Enter the ${name} fine in pesos, from 0 to ${MAX_FINE_PESOS.toLocaleString('en-PH')}, like 400 or 400.50.`);
+    cents[kind] = value;
+  }
+  const userId = currentUserId(req);
+  const saved = await withTransaction(async (client) => {
+    const before = await loadFineRates(client);
+    if (FINE_KINDS.every((kind) => before[kind] === cents[kind])) return null;
+    await client.query(
+      `INSERT INTO dues_rates (kind, amount, updated_by, updated_at)
+       SELECT x.kind, x.amount, $3, NOW() FROM unnest($1::text[], $2::numeric[]) AS x(kind, amount)
+       ON CONFLICT (kind) DO UPDATE SET amount = EXCLUDED.amount, updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at
+       WHERE dues_rates.amount IS DISTINCT FROM EXCLUDED.amount`,
+      [FINE_KINDS, FINE_KINDS.map((kind) => centsToString(cents[kind])), userId]
+    );
+    await createAuditLog({
+      client, user: req.user, action: 'ABSENCE_FINES_CHANGED', module: MODULE, entityType: 'dues_rates', entityId: 'absence_fines',
+      description: `Set the absence fine to ${pesosText(cents.absence_fine)} for a meeting and ${pesosText(cents.assembly_absence_fine)} for a General Assembly`,
+      oldValues: Object.fromEntries(FINE_KINDS.map((kind) => [kind, centsToString(before[kind])])),
+      newValues: Object.fromEntries(FINE_KINDS.map((kind) => [kind, centsToString(cents[kind])])),
+      ...getRequestMeta(req),
+    });
+    return loadFineRates(client);
+  });
+  return res.json({
+    success: true,
+    message: saved ? 'Absence fines saved. Meetings finalized from now on charge these amounts; fines already charged keep theirs.' : 'Nothing changed: the fines were already these amounts.',
+    data: presentFines(saved || await loadFineRates()),
+  });
 }
