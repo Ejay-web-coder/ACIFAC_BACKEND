@@ -16,6 +16,7 @@ import {
   searchKadiwaMembers,
   updateInventoryItem,
   updateKadiwaBranch,
+  updateKadiwaBranchCapital,
 } from '../controllers/kadiwaController.js';
 
 const router = express.Router();
@@ -30,6 +31,8 @@ router.get('/', listKadiwaData);
 router.get('/branches', listKadiwaBranches);
 router.post('/branches', createKadiwaBranch);
 router.patch('/branches/:id', updateKadiwaBranch);
+// The branch's capital (puhunan), as the office types it in.
+router.patch('/branches/:id/capital', updateKadiwaBranchCapital);
 router.get('/sales', listKadiwaSales);
 // The Kadiwa chart and products of one branch or all.
 router.get('/analytics', getKadiwaAnalytics);

@@ -2140,6 +2140,30 @@ test('kadiwa branches: each branch has its own stock, sales and vendors; totals 
   // Renamed and reopened.
   const reopened = await admin.patch(`/api/kadiwa/branches/${branchId}`, { name: 'Barahan Store', address: 'Barahan', status: 'active' });
   assert.deepEqual([reopened.status, reopened.data.branch.name, reopened.data.branch.status], [200, 'Barahan Store', 'active']);
+
+  // Each branch's capital (puhunan), typed in by the office: 0 until entered; all branches add up.
+  const capitalOf = async (branch) => Number((await admin.get(`/api/kadiwa?branch=${branch}`)).data.summary.capital);
+  assert.equal(await capitalOf(branchId), 0);
+  assert.equal((await member.patch(`/api/kadiwa/branches/${branchId}/capital`, { capital: '5000' })).status, 403);
+  for (const bad of ['', '-5', 'abc', '50,000', '1.234', '100000000.01']) {
+    assert.equal((await admin.patch(`/api/kadiwa/branches/${branchId}/capital`, { capital: bad })).status, 400, `refused: ${bad}`);
+  }
+  assert.equal((await admin.patch('/api/kadiwa/branches/999999/capital', { capital: '5' })).status, 404);
+  const mainBefore = await capitalOf(1);
+  const setCapital = await admin.patch(`/api/kadiwa/branches/${branchId}/capital`, { capital: '50000.50' });
+  assert.deepEqual([setCapital.status, Number(setCapital.data.branch.capital)], [200, 50000.5], JSON.stringify(setCapital.data));
+  assert.equal(await capitalOf(branchId), 50000.5);
+  assert.equal(Number((await admin.get('/api/kadiwa?branch=all')).data.summary.capital), mainBefore + 50000.5, 'all branches add up');
+  assert.equal(Number((await admin.get('/api/kadiwa/branches')).data.branches.find((branch) => branch.id === branchId).capital), 50000.5);
+  const capitalLog = (await pool.query(`SELECT old_values, new_values FROM audit_logs WHERE action = 'KADIWA_CAPITAL_UPDATED' AND entity_id = $1 ORDER BY id DESC LIMIT 1`, [String(branchId)])).rows[0];
+  assert.deepEqual([capitalLog.old_values.capital, capitalLog.new_values.capital], ['0.00', '50000.50']);
+  // Saving the same amount again changes nothing; 0 clears it. Vendors never see it.
+  await admin.patch(`/api/kadiwa/branches/${branchId}/capital`, { capital: 50000.5 });
+  assert.equal(Number((await pool.query(`SELECT COUNT(*) FROM audit_logs WHERE action = 'KADIWA_CAPITAL_UPDATED' AND entity_id = $1`, [String(branchId)])).rows[0].count), 1);
+  assert.ok(!('capital' in ((await vendor.get('/api/vendor/kadiwa')).data.branch || {})));
+  assert.equal((await admin.patch(`/api/kadiwa/branches/${branchId}/capital`, { capital: '0' })).status, 200);
+  assert.equal(await capitalOf(branchId), 0);
+
   // Leave the main store's stock as it was for later tests.
   await pool.query('DELETE FROM kadiwa_inventory WHERE id = $1', [atMain.data.item.id]);
 });

@@ -65,7 +65,7 @@ const withLines = (sale) => ({ ...sale, lines: presentSaleLines(sale) });
 // its reports and the sales history can show one branch or all of them.
 
 const branchSelect = `
-  SELECT b.id, b.name, b.address, b.status, b.created_at AS "createdAt",
+  SELECT b.id, b.name, b.address, b.status, b.capital, b.created_at AS "createdAt",
          (SELECT COUNT(*)::int FROM kadiwa_inventory i WHERE i.branch_id = b.id AND i.deleted_at IS NULL) AS products,
          (SELECT COUNT(*)::int FROM users u WHERE u.kadiwa_branch_id = b.id AND u.role = 'VENDOR') AS vendors
   FROM kadiwa_branches b`;
@@ -144,6 +144,30 @@ export async function updateKadiwaBranch(req, res) {
   return res.json({ success: true, branch });
 }
 
+// PATCH /api/kadiwa/branches/:id/capital { capital }
+// The branch's capital (puhunan), as the office counts it: 0 to clear it.
+// Closed branches keep theirs and can still have it corrected.
+export async function updateKadiwaBranchCapital(req, res) {
+  const id = readBranchFilter(req.params.id);
+  if (!id) throw badRequest('Choose a valid branch.');
+  const cents = parseMoneyInput(req.body?.capital, { allowZero: true });
+  if (cents === null) throw badRequest('Enter the capital as an amount in pesos, e.g. 50000 or 50000.50.');
+  await withTransaction(async (client) => {
+    const before = (await client.query('SELECT name, capital FROM kadiwa_branches WHERE id = $1 FOR UPDATE', [id])).rows[0];
+    if (!before) throw notFound('Branch not found.');
+    const capital = centsToString(cents);
+    if (toCents(before.capital) === cents) return;
+    await client.query('UPDATE kadiwa_branches SET capital = $2, updated_at = NOW() WHERE id = $1', [id, capital]);
+    await createAuditLog({
+      client, user: req.user, action: 'KADIWA_CAPITAL_UPDATED', module: 'Kadiwa', entityType: 'kadiwa_branch', entityId: String(id),
+      description: `Set the capital of the Kadiwa store branch ${before.name} to PHP ${capital}`,
+      oldValues: { capital: centsToString(toCents(before.capital)) }, newValues: { capital }, ...getRequestMeta(req),
+    });
+  });
+  const branch = (await query(`${branchSelect} WHERE b.id = $1`, [id])).rows[0];
+  return res.json({ success: true, branch });
+}
+
 // The period of a Kadiwa chart: from and to as YYYY-MM-DD, at most a year apart.
 function readAnalyticsPeriod(source) {
   const from = String(source.from || '');
@@ -203,7 +227,9 @@ export async function listKadiwaData(req, res) {
               (SELECT COUNT(*)::int FROM kadiwa_inventory WHERE cost_price IS NULL AND deleted_at IS NULL AND ${inBranch()}) AS "missingCostItems",
               -- Stock at cost price, as the notebook totals it; selling price where no cost is set.
               (SELECT COALESCE(SUM(ROUND(stock * COALESCE(cost_price, price), 2)), 0) FROM kadiwa_inventory WHERE deleted_at IS NULL AND ${inBranch()}) AS "inventoryValue",
-              (SELECT COUNT(*)::int FROM kadiwa_inventory WHERE stock <= reorder_level AND deleted_at IS NULL AND ${inBranch()}) AS "lowStockItems"
+              (SELECT COUNT(*)::int FROM kadiwa_inventory WHERE stock <= reorder_level AND deleted_at IS NULL AND ${inBranch()}) AS "lowStockItems",
+              -- The capital (puhunan) the office typed in: the branch's, or every branch's added up.
+              (SELECT COALESCE(SUM(capital), 0) FROM kadiwa_branches WHERE ($1::int IS NULL OR id = $1)) AS capital
        FROM kadiwa_sales WHERE ${inBranch()}`,
       [branchId]
     ),
