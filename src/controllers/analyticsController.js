@@ -477,7 +477,7 @@ export async function listShareCapitalBandMembers(req, res) {
   return res.json({
     success: true,
     band,
-    members: result.rows.map((row) => ({ ...row, id: Number(row.id), memberNumber: row.memberNumber || '—', shareCapital: Number(row.shareCapital) })),
+    members: result.rows.map((row) => ({ ...row, id: Number(row.id), memberNumber: row.memberNumber || '-', shareCapital: Number(row.shareCapital) })),
   });
 }
 

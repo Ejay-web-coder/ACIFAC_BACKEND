@@ -420,7 +420,7 @@ export async function postReviewedDocument(req, res) {
   return res.status(200).json({ success: true, data: mapScan(posted.scan), message: `${posted.result.label}.` });
 }
 
-// POST /api/ocr/:id/verify — re-runs verification (e.g. after the member was
+// POST /api/ocr/:id/verify: re-runs verification (e.g. after the member was
 // registered or stock changed) without changing the extracted data.
 export async function reverifyDocument(req, res) {
   const id = parseId(req.params.id, 'document ID');
@@ -507,7 +507,7 @@ async function rereadCrossCheck(req, row, { background = false } = {}) {
   return verifyAndAutoPost(req, scan, 'Second reading done.', { background });
 }
 
-// POST /api/ocr/:id/retry — runs the AI again on the stored file of a scan
+// POST /api/ocr/:id/retry: runs the AI again on the stored file of a scan
 // whose reading failed (e.g. the AI service was busy), without waiting for
 // the next automatic try.
 export async function retryDocument(req, res) {
@@ -558,7 +558,7 @@ export async function retryDueScans({ limit = 1 } = {}) {
   return processed;
 }
 
-// POST /api/ocr/retry-due — called by the open OCR Scanner page every few
+// POST /api/ocr/retry-due: called by the open OCR Scanner page every few
 // seconds while scans are queued (serverless hosting has no timers), so a
 // busy AI never leaves a scan waiting for someone to press Retry.
 export async function retryDue(req, res) {
@@ -567,7 +567,7 @@ export async function retryDue(req, res) {
   return res.status(200).json({ success: true, data: processed.map(mapScan), queued: queued.count, nextAt: queued.next });
 }
 
-// POST /api/ocr/reject-flagged — rejects, in one go, every scan that is
+// POST /api/ocr/reject-flagged: rejects, in one go, every scan that is
 // flagged: not saved, not already rejected, and either failed verification or
 // could not be read. Scans still queued for another automatic reading are
 // left alone. Nothing is deleted; the scans stay in the records as Rejected.
@@ -594,7 +594,7 @@ export async function rejectFlagged(req, res) {
   });
 }
 
-// DELETE /api/ocr/:id — deletes a scan that is not needed (a wrong or test
+// DELETE /api/ocr/:id: deletes a scan that is not needed (a wrong or test
 // upload, a rejected form) with its stored file, IDs and 2x2 picture. A scan
 // saved to records cannot be deleted: the member or loan it created uses its
 // files. The deletion is kept in the audit log.
@@ -620,7 +620,7 @@ export async function deleteScan(req, res) {
   return res.status(200).json({ success: true, message: `Scan ${deleted.original_file_name} deleted.` });
 }
 
-// POST /api/ocr/:id/undo — takes back a form the scanner saved by itself,
+// POST /api/ocr/:id/undo: takes back a form the scanner saved by itself,
 // within UNDO_WINDOW_HOURS: the new member, or the loan application or rental
 // request still waiting for approval, is removed and the scan goes back to
 // review, where it is only saved again by an admin.

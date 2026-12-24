@@ -1,5 +1,5 @@
 -- OCR scans can now be captured with a camera as well as uploaded, are checked
--- for authenticity, and — once verified — are posted to the module they belong
+-- for authenticity, and, once verified, are posted to the module they belong
 -- to (members, loans, savings, machinery, Kadiwa sales).
 
 ALTER TABLE document_scans

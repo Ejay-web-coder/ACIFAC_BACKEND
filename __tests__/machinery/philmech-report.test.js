@@ -6,9 +6,9 @@ const tractorOf = (report) => report.machines.find((machine) => machine.machiner
 
 describe('PhilMech utilization report (reportWindow, buildPhilmechReport)', () => {
   test('the report covers the chosen months, leap years included', () => {
-    expect(reportWindow(2026, 1, 7)).toEqual({ from: '2026-01-01', to: '2026-07-31', label: 'January–July 2026', monthsChosen: true });
+    expect(reportWindow(2026, 1, 7)).toEqual({ from: '2026-01-01', to: '2026-07-31', label: 'January-July 2026', monthsChosen: true });
     expect(reportWindow(2024, 2, 2).to).toBe('2024-02-29');
-    expect(reportWindow(2026).label).toBe('January–December 2026');
+    expect(reportWindow(2026).label).toBe('January-December 2026');
   });
 
   test('lists the per-service machines with their implements', () => {

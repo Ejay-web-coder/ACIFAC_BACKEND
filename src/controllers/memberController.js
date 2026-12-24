@@ -776,7 +776,7 @@ export async function listSavingsMembers(req, res) {
     query(`SELECT COUNT(*)::int AS total ${from}`, params),
   ]);
   const members = rows.rows.map((row) => ({
-    id: Number(row.id), memberNumber: row.memberNumber || '—', memberName: row.memberName || 'Unknown Member',
+    id: Number(row.id), memberNumber: row.memberNumber || '-', memberName: row.memberName || 'Unknown Member',
     balance: Number(row.balance), deposits: Number(row.deposits), withdrawals: Number(row.withdrawals),
     transactions: row.transactions, lastTransactionDate: row.lastTransactionDate,
   }));
@@ -815,7 +815,7 @@ export async function getMemberSavings(req, res) {
   const keepCents = maintainingCentsFor(member.status);
   return res.status(200).json({
     success: true,
-    member: { id: Number(member.id), memberNumber: member.member_number || '—', memberName: member.name, status: member.status },
+    member: { id: Number(member.id), memberNumber: member.member_number || '-', memberName: member.name, status: member.status },
     summary: {
       balance: Number(t.balance), deposits: Number(t.deposits), withdrawals: Number(t.withdrawals), transactions: t.entries,
       maintainingBalance: keepCents / 100, withdrawable: Number(centsToString(Math.max(0, toCents(t.balance) - keepCents))),
@@ -874,7 +874,7 @@ export async function listSavingsRecords(req, res) {
     id: Number(row.id),
     memberId: Number(row.memberId),
     memberName: row.memberName || 'Unknown Member',
-    memberNumber: row.memberNumber || '—',
+    memberNumber: row.memberNumber || '-',
     date: row.date,
     amount: Number(row.amount),
     type: row.type,

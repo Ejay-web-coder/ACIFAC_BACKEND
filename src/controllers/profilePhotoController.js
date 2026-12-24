@@ -13,7 +13,7 @@ import { IMAGE_TYPES } from '../middleware/upload.js';
 const MIME_BY_EXTENSION = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp' };
 export const photoMimeType = (reference) => MIME_BY_EXTENSION[String(reference || '').split('.').pop()?.toLowerCase()] || 'application/octet-stream';
 
-// GET /api/auth/profile-photo — own uploaded picture only. A member's 2x2
+// GET /api/auth/profile-photo: own uploaded picture only. A member's 2x2
 // registration photo is not used here (the top bar shows their initial until
 // they upload one); administrators still see it on the member record.
 // No picture is 204 No Content, not 404: the top bar asks on every sign-in, and

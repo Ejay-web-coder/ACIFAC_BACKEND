@@ -23,7 +23,7 @@ export function reportWindow(year, fromMonth, toMonth) {
   return {
     from: `${year}-${String(first).padStart(2, '0')}-01`,
     to: `${year}-${String(last).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`,
-    label: first === last ? `${MONTHS[first - 1]} ${year}` : `${MONTHS[first - 1]}–${MONTHS[last - 1]} ${year}`,
+    label: first === last ? `${MONTHS[first - 1]} ${year}` : `${MONTHS[first - 1]}-${MONTHS[last - 1]} ${year}`,
     monthsChosen: Boolean(fromMonth && toMonth),
   };
 }

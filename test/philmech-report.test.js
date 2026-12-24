@@ -39,9 +39,9 @@ const build = (aggregates = { 'M-006': { area: { member: '3.0000', non_member: '
 });
 
 test('report window covers the chosen months inclusively', () => {
-  assert.deepEqual(reportWindow(2026, 1, 7), { from: '2026-01-01', to: '2026-07-31', label: 'January–July 2026', monthsChosen: true });
+  assert.deepEqual(reportWindow(2026, 1, 7), { from: '2026-01-01', to: '2026-07-31', label: 'January-July 2026', monthsChosen: true });
   assert.equal(reportWindow(2024, 2, 2).to, '2024-02-29');
-  assert.equal(reportWindow(2026).label, 'January–December 2026');
+  assert.equal(reportWindow(2026).label, 'January-December 2026');
 });
 
 test('machines: per-service machines and machines with records, implements under their tractor', () => {
@@ -87,7 +87,7 @@ test('warnings flag what made the paper report disagree', () => {
   assert.deepEqual(codes('M-005'), ['SERVICE_WITHOUT_AREA', 'NO_BEGINNING_CASH']);
   const outside = report.machines[1].warnings[0].message;
   assert.match(outside, /Pedro Santos \(2026-08-02\)/);
-  assert.match(outside, /January–July 2026/);
+  assert.match(outside, /January-July 2026/);
 });
 
 test('summary area and expenses that disagree with the lists are errors', () => {
