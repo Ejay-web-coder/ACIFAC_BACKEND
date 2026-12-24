@@ -904,7 +904,7 @@ function checkLoanAmounts(data, add) {
 // The printed Kadiwa forms, as Add Inventory and New Sale would save them,
 // for the main store (branch 1): scanned forms do not say the branch.
 const inventoryProducts = async (db) => (await db.query(
-  `SELECT id, name, size_value AS "sizeValue", size_unit AS "sizeUnit", price, stock, cost_price AS "costPrice"
+  `SELECT id, name, size_value AS "sizeValue", size_unit AS "sizeUnit", price, stock, cost_price AS "costPrice", kind
      FROM kadiwa_inventory WHERE deleted_at IS NULL AND branch_id = 1 ORDER BY LOWER(name), size_value NULLS FIRST, id`
 )).rows.map((product) => ({ ...product, label: product.sizeValue === null || !product.sizeUnit ? product.name : `${product.name} ${Number(product.sizeValue)} ${product.sizeUnit}` }));
 
@@ -1258,7 +1258,7 @@ async function saveToModule(client, req, scan, documentType, data, target) {
     // Recorded under the account that posts the scan; the name on the paper goes to the audit log.
     const saleId = await insertKadiwaSale(client, req, {
       encoderName: recorderName(req.user).slice(0, 200), preparedOnPaper: String(data.preparedBy || '').trim().slice(0, 200), saleDate: data.saleDate, manual: { Groceries: 0, Vegetables: 0, Meat: 0 },
-      expensesCents: expenseLines.reduce((sum, line) => sum + line.cents, 0), items: reading.items.map(({ inventoryId, quantity }) => ({ inventoryId, quantity })), goods, expenseLines,
+      expensesCents: expenseLines.reduce((sum, line) => sum + line.cents, 0), items: reading.items.map(({ inventoryId, quantity, price }) => ({ inventoryId, quantity, price: price ?? null })), goods, expenseLines,
     });
     return { module: 'kadiwa', recordId: saleId, label: `Kadiwa sale ${saleId} recorded` };
   }

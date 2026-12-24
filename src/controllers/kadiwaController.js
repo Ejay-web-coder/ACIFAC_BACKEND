@@ -329,7 +329,7 @@ export async function insertKadiwaSale(client, req, { encoderName, preparedOnPap
   // oversell or deadlock.
   const ids = [...new Set(items.map((item) => item.inventoryId))].sort();
   const products = ids.length
-    ? (await client.query('SELECT id, name, size_value, size_unit, category, unit, stock, price, cost_price FROM kadiwa_inventory WHERE id = ANY($1::varchar[]) AND deleted_at IS NULL AND branch_id = $2 ORDER BY id FOR UPDATE', [ids, branchId])).rows
+    ? (await client.query('SELECT id, name, size_value, size_unit, category, unit, stock, price, cost_price, kind FROM kadiwa_inventory WHERE id = ANY($1::varchar[]) AND deleted_at IS NULL AND branch_id = $2 ORDER BY id FOR UPDATE', [ids, branchId])).rows
     : [];
   for (const product of products) product.label = productLabel(product.name, product.size_value, product.size_unit);
   const byId = new Map(products.map((product) => [product.id, product]));
@@ -348,8 +348,12 @@ export async function insertKadiwaSale(client, req, { encoderName, preparedOnPap
   let costCents = 0;
   for (const item of items) {
     const product = byId.get(item.inventoryId);
-    const line = (await client.query('SELECT ROUND($1::numeric * $2::numeric, 2) AS total, ROUND($1::numeric * $3::numeric, 2) AS cost', [item.quantity, product.price, product.cost_price])).rows[0];
-    lines.push({ product, quantity: item.quantity, lineTotal: line.total, lineCost: line.cost });
+    // Goods are sold at the price typed at the sale (their inventory price, if any, when none was typed);
+    // groceries at their inventory selling price.
+    const unitPrice = product.kind === 'goods' ? item.price ?? (Number(product.price) > 0 ? product.price : null) : product.price;
+    if (unitPrice === null) throw badRequest(`Enter the selling price of ${product.label}: goods are sold at the price typed at the sale.`);
+    const line = (await client.query('SELECT ROUND($1::numeric * $2::numeric, 2) AS total, ROUND($1::numeric * $3::numeric, 2) AS cost', [item.quantity, unitPrice, product.cost_price])).rows[0];
+    lines.push({ product, quantity: item.quantity, unitPrice, lineTotal: line.total, lineCost: line.cost });
     totals[product.category] = (totals[product.category] || 0) + toCents(line.total);
     costCents += toCents(line.cost);
   }
@@ -409,7 +413,7 @@ export async function insertKadiwaSale(client, req, { encoderName, preparedOnPap
     await client.query(
       `INSERT INTO kadiwa_sale_items (sale_id, inventory_id, item_name, category, unit, quantity, unit_price, line_total, unit_cost, line_cost)
        VALUES ($1, $2, $3, $4, $5, $6::numeric, $7::numeric, $8::numeric, $9::numeric, $10::numeric)`,
-      [id, line.product.id, line.product.label.slice(0, 200), line.product.category, line.product.unit, line.quantity, line.product.price, line.lineTotal, line.product.cost_price, line.lineCost]
+      [id, line.product.id, line.product.label.slice(0, 200), line.product.category, line.product.unit, line.quantity, line.unitPrice, line.lineTotal, line.product.cost_price, line.lineCost]
     );
   }
   if (memberPurchases.length) {
@@ -445,7 +449,7 @@ export async function insertKadiwaSale(client, req, { encoderName, preparedOnPap
       ...(pending ? { status: 'pending' } : { capital_change: capitalChange(net) }),
       goods: goods.map((good) => ({ name: good.name, amount: good.amount })),
       expenses: expenseLines.map((line) => ({ description: line.description, amount: line.amount })),
-      items: lines.map((line) => ({ id: line.product.id, name: line.product.label, quantity: line.quantity, unit_price: line.product.price, unit_cost: line.product.cost_price, line_total: line.lineTotal, line_cost: line.lineCost })),
+      items: lines.map((line) => ({ id: line.product.id, name: line.product.label, quantity: line.quantity, unit_price: line.unitPrice, unit_cost: line.product.cost_price, line_total: line.lineTotal, line_cost: line.lineCost })),
       member_purchases: memberPurchases.map((purchase) => ({ member_number: buyerById.get(purchase.memberId).member_number, name: buyerById.get(purchase.memberId).name, amount: centsToString(purchase.amountCents) })),
     },
     ...getRequestMeta(req),
@@ -571,13 +575,18 @@ function parseSaleDate(value) {
 // decrement the stock and count as GROCERIES. The older per-category amounts
 // and `totalExpenses` are still accepted. The seller is the person who saves
 // the sale; a typed name is not taken.
-// Store items sold from the inventory: [{ inventoryId, quantity }].
+// Store items sold from the inventory: [{ inventoryId, quantity, price }].
+// price: the selling price typed at the sale, for goods (their price is set by
+// the office each sale); groceries are sold at their inventory selling price.
 function parseStoreItems(value) {
   const rawItems = Array.isArray(value) ? value.slice(0, 100) : [];
   return rawItems.map((item) => {
     const quantity = String(item?.quantity ?? '').trim();
     if (!item?.inventoryId || !QUANTITY_PATTERN.test(quantity) || Number(quantity) <= 0) throw badRequest('Each store item needs a product and a quantity greater than zero.');
-    return { inventoryId: cleanString(String(item.inventoryId), 30), quantity };
+    const priceText = String(item?.price ?? '').trim();
+    const priceCents = priceText ? parseMoneyInput(priceText) : null;
+    if (priceText && priceCents === null) throw badRequest('The selling price of a store item must be more than zero, with at most two decimals.');
+    return { inventoryId: cleanString(String(item.inventoryId), 30), quantity, price: priceCents === null ? null : centsToString(priceCents) };
   });
 }
 
@@ -764,6 +773,8 @@ function readInventoryKind(value, fallback, prefix = '') {
 // (150 g, 1.5 L), the unit it is counted in, the quantity, selling price,
 // cost price and low-stock level. `prefix` names the sheet row in errors.
 // `kind`: the inventory it goes to when the row does not say (groceries or goods).
+// Goods have no selling price (it is typed at each sale): price is null when
+// left blank for goods, or for an edit that does not say the inventory (checked there).
 function parseInventoryInput(body, { prefix = '', kind: defaultKind = 'groceries' } = {}) {
   const fail = (message) => badRequest(`${prefix}${message}`);
   const name = cleanString(body.name, 200);
@@ -779,15 +790,16 @@ function parseInventoryInput(body, { prefix = '', kind: defaultKind = 'groceries
   if (!unit) throw fail('Choose what the quantity is counted in.');
   const stock = String(body.stock ?? 0).trim();
   if (!QUANTITY_PATTERN.test(stock)) throw fail('The quantity must be zero or more, with at most two decimals.');
-  const priceCents = parseMoneyInput(body.price ?? '', { allowZero: true });
-  if (priceCents === null) throw fail('Enter the selling price, with at most two decimals.');
+  const priceText = String(body.price ?? '').trim();
+  const priceCents = priceText || kind === 'groceries' ? parseMoneyInput(priceText, { allowZero: true }) : null;
+  if (priceCents === null && (priceText || kind === 'groceries')) throw fail('Enter the selling price, with at most two decimals.');
   const costText = String(body.costPrice ?? '').trim();
   if (!costText) throw fail('Enter the cost price.');
   const costCents = parseMoneyInput(costText, { allowZero: true });
   if (costCents === null) throw fail('The cost price must be zero or more, with at most two decimals.');
   const reorderLevel = String(body.reorderLevel ?? 10).trim();
   if (!QUANTITY_PATTERN.test(reorderLevel)) throw fail('The low-stock level must be zero or more.');
-  return { name, kind, category, sizeValue, sizeUnit, unit, stock, price: centsToString(priceCents), costPrice: costCents === null ? null : centsToString(costCents), reorderLevel };
+  return { name, kind, category, sizeValue, sizeUnit, unit, stock, price: priceCents === null ? null : centsToString(priceCents), costPrice: costCents === null ? null : centsToString(costCents), reorderLevel };
 }
 
 // The same product is the same name, size and counting unit (Toyo 200 mL by
@@ -855,7 +867,7 @@ export async function insertInventoryItems(client, req, rows, { source = '', bra
             WITH ORDINALITY AS r(name, category, size_value, size_unit, unit, stock, price, cost_price, reorder_level, kind, ord)
       ORDER BY r.ord
      RETURNING id`,
-    [column('name'), column('category'), column('sizeValue'), column('sizeUnit'), column('unit'), column('stock'), column('price'), column('costPrice'), column('reorderLevel'), branch.id, column('kind')]
+    [column('name'), column('category'), column('sizeValue'), column('sizeUnit'), column('unit'), column('stock'), items.map((item) => item.price ?? '0'), column('costPrice'), column('reorderLevel'), branch.id, column('kind')]
   )).rows.map((row) => row.id);
   const kinds = [...new Set(items.map((item) => kindLabel(item.kind)))].join(' and ');
   const description = `${items.length === 1
@@ -881,13 +893,14 @@ export async function updateInventoryItem(req, res) {
     if (!before) throw notFound('Inventory item not found.');
     const existing = await findExisting(client, [input], id, before.branchId);
     if (existing) throw conflict(`${productLabel(input.name, input.sizeValue, input.sizeUnit)} (${input.unit}) is already in this branch's ${kindLabel(existing.kind)} inventory as ${existing.id}.`);
+    if (input.price === null && (input.kind ?? before.kind) !== 'goods') throw badRequest('Enter the selling price, with at most two decimals.');
     const stockChanged = counted !== null && toCents(counted) !== toCents(before.stock);
     if (stockChanged && (!QUANTITY_PATTERN.test(expected) || toCents(expected) !== toCents(before.stock))) {
       throw conflict(`The quantity of ${productLabel(before.name, before.sizeValue, before.sizeUnit)} is now ${Number(before.stock)} ${before.unit}: a sale or restock was saved while you were editing. Open it again to enter the count.`);
     }
     await client.query(
       `UPDATE kadiwa_inventory
-          SET name = $2, category = $3, size_value = $4::numeric, size_unit = $5, unit = $6, price = $7::numeric,
+          SET name = $2, category = $3, size_value = $4::numeric, size_unit = $5, unit = $6, price = COALESCE($7::numeric, price),
               cost_price = $8::numeric, reorder_level = $9::numeric, stock = COALESCE($10::numeric, stock), kind = COALESCE($11, kind), updated_at = NOW()
         WHERE id = $1`,
       [id, input.name, input.category, input.sizeValue, input.sizeUnit, input.unit, input.price, input.costPrice, input.reorderLevel, stockChanged ? counted : null, input.kind]

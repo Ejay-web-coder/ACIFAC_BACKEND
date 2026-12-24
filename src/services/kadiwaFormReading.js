@@ -118,7 +118,9 @@ export function readInventoryForm(raw, existing = []) {
 
 // The AI's reading of a Daily Sales form, as the New Sale sheet: goods (matched
 // to the form's list), store items (matched to the inventory) and expenses.
-// products: { id, label, name, price, stock, costPrice } of the inventory.
+// products: { id, label, name, price, stock, costPrice, kind } of the inventory.
+// Goods (kind 'goods') have no set selling price: their price is the amount
+// written on the paper over the quantity.
 export function readSalesForm(raw, goods, products) {
   const warnings = [];
   const goodsByName = new Map(goods.map((good) => [compact(good.name), good]));
@@ -154,13 +156,24 @@ export function readSalesForm(raw, goods, products) {
     const product = byId.get(text(line.inventoryId, 30).toUpperCase()) || byLabel.get(compact(text(line.product)));
     if (!product) { unmatched.push(text(line.product) || text(line.inventoryId)); warnings.push(`Store item "${text(line.product) || text(line.inventoryId)}" (${quantity}) is not in the inventory. Add it with Add Inventory, or sell it as other goods.`); continue; }
     const amount = cents(number(line.amount));
+    const isGoods = product.kind === 'goods';
+    if (isGoods && amount === null && !(Number(product.price) > 0)) warnings.push(`${product.label}: goods are sold at the day's price, but no amount was read. Type the amount.`);
     const computed = times(quantity, Math.round(Number(product.price) * 100));
-    if (amount !== null && Math.abs(amount - computed) > TOLERANCE_CENTS) warnings.push(`${product.label}: ${quantity} × ${peso(Math.round(Number(product.price) * 100))} = ${peso(computed)}, but the form says ${peso(amount)}.`);
+    if (!isGoods && amount !== null && Math.abs(amount - computed) > TOLERANCE_CENTS) warnings.push(`${product.label}: ${quantity} × ${peso(Math.round(Number(product.price) * 100))} = ${peso(computed)}, but the form says ${peso(amount)}.`);
     if (Number(quantity) > Number(product.stock)) warnings.push(`${product.label}: the form sold ${quantity}, but only ${Number(product.stock)} are in stock.`);
     const existing = items.find((item) => item.inventoryId === product.id);
-    if (existing) existing.quantity = String(Number(existing.quantity) + Number(quantity));
-    else items.push({ inventoryId: product.id, label: product.label, quantity });
+    if (existing) {
+      existing.quantity = String(Number(existing.quantity) + Number(quantity));
+      if (isGoods) existing.amountCents = amount === null || existing.amountCents === null ? null : existing.amountCents + amount;
+    } else items.push({ inventoryId: product.id, label: product.label, quantity, ...(isGoods ? { amountCents: amount } : {}) });
   }
+  // Goods: the selling price is the amount written over the quantity sold.
+  for (const item of items) {
+    if (item.amountCents === undefined) continue;
+    if (item.amountCents !== null && Number(item.quantity) > 0) item.price = (Math.round(item.amountCents / Number(item.quantity)) / 100).toFixed(2);
+    delete item.amountCents;
+  }
+  const itemPriceCents = (item) => Math.round(Number(item.price ?? byId.get(item.inventoryId).price) * 100);
 
   const expenses = list(raw?.expenses, 30).map((line) => ({ description: text(line.description, 120), amount: number(line.amount) }))
     .filter((line) => line.description || line.amount);
@@ -170,7 +183,7 @@ export function readSalesForm(raw, goods, products) {
 
   // The totals written on the paper against the lines read.
   const goodsCents = readGoods.reduce((sum, good) => sum + (cents(good.amount) ?? (good.quantity && cents(good.price) ? times(good.quantity, cents(good.price)) : 0)), 0)
-    + items.reduce((sum, item) => sum + times(item.quantity, Math.round(Number(byId.get(item.inventoryId).price) * 100)), 0);
+    + items.reduce((sum, item) => sum + times(item.quantity, itemPriceCents(item)), 0);
   const expenseCents = expenses.reduce((sum, line) => sum + (cents(line.amount) ?? 0), 0);
   const written = { goodsSold: number(raw?.totals?.goodsSold), expenses: number(raw?.totals?.expenses), netIncome: number(raw?.totals?.netIncome) };
   if (written.goodsSold && Math.abs(cents(written.goodsSold) - goodsCents) > TOLERANCE_CENTS) warnings.push(`The goods and store items read add up to ${peso(goodsCents)}, but the TOTAL GOODS SOLD on the form says ${peso(cents(written.goodsSold))}.`);
