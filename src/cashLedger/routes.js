@@ -2,7 +2,7 @@ import express from 'express';
 import { requireAdmin, requireAuth } from '../middleware/auth.js';
 import {
   createCategory, createEntry, createImport, createYear, deleteCategory, deleteEntry, deleteYear, entryHistory, getEntry, lastEntryOfPayee,
-  listCategories, listEntries, listImports, listParticulars, listYears, reorderCategories, undoImport, updateCategory, updateEntry, updateYear,
+  listCategories, listEntries, listImports, listParticulars, listYears, reorderCategories, undoImport, updateCashInBank, updateCategory, updateEntry, updateYear,
 } from './controller.js';
 import { getIncome } from './income.js';
 
@@ -14,6 +14,7 @@ export const cashLedgerRoutes = express.Router()
   .get('/income', getIncome)
   .post('/years', createYear)
   .patch('/years/:id', updateYear)
+  .put('/years/:id/cash-in-bank', updateCashInBank)
   .delete('/years/:id', deleteYear)
   .get('/years/:id/entries', listEntries)
   .get('/years/:id/imports', listImports)

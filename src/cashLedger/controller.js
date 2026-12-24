@@ -23,6 +23,7 @@ async function audit(client, req, { entryId = null, action, oldValues = null, ne
 
 const YEAR_SELECT = `
   SELECT y.id, y.year, y.beginning_balance::text AS "beginningBalance", y.is_closed AS "isClosed",
+         y.cash_in_bank::text AS "cashInBank", y.cash_in_bank_at AS "cashInBankAt", y.cash_in_bank_by AS "cashInBankBy",
          (SELECT COUNT(*) FROM ledger_entries e WHERE e.year_id = y.id)::int AS "entryCount",
          COALESCE(t.receipts, 0)::text AS receipts, COALESCE(t.disbursements, 0)::text AS disbursements,
          (y.beginning_balance + COALESCE(t.receipts, 0) - COALESCE(t.disbursements, 0))::text AS "endingBalance"
@@ -148,6 +149,28 @@ export async function updateYear(req, res) {
     return (await client.query(`${YEAR_SELECT} WHERE y.id = $1`, [id])).rows[0];
   });
   return res.json({ success: true, data: row, message: 'Year saved.' });
+}
+
+// PUT /api/cash-ledger/years/:id/cash-in-bank { cashInBank } : the year's cash in bank, typed in on the
+// Ledger tab. A figure beside the cash book, not an entry: no balance or total changes. Empty or null clears it.
+export async function updateCashInBank(req, res) {
+  const id = parseId(req.params.id, 'year ID');
+  const typed = req.body?.cashInBank;
+  const clear = typed === null || typed === undefined || String(typed).trim() === '';
+  const cents = clear ? null : parseAmountCents(typed, { allowZero: true });
+  if (!clear && cents === null) throw badRequest('Enter the cash in bank as an amount with at most two decimals.');
+  const row = await withTransaction(async (client) => {
+    const year = await lockYear(client, id);
+    if (year.is_closed) throw conflict(`${year.year} is closed. Reopen it under Settings > Years to change its cash in bank.`);
+    const before = (await client.query('SELECT cash_in_bank::text AS amount FROM ledger_years WHERE id = $1', [id])).rows[0].amount;
+    const after = cents === null ? null : centsToString(cents);
+    if ((before === null ? null : toCents(before)) !== cents) {
+      await client.query('UPDATE ledger_years SET cash_in_bank = $2::numeric, cash_in_bank_at = NOW(), cash_in_bank_by = $3, updated_at = NOW() WHERE id = $1', [id, after, recorderName(req.user)]);
+      await audit(client, req, { action: 'CASH_IN_BANK', oldValues: { year: year.year, cashInBank: before }, newValues: { year: year.year, cashInBank: after } });
+    }
+    return (await client.query(`${YEAR_SELECT} WHERE y.id = $1`, [id])).rows[0];
+  });
+  return res.json({ success: true, data: row, message: 'Cash in bank saved.' });
 }
 
 // DELETE /api/cash-ledger/years/:id : only a year added by mistake, with no entries and no imports.

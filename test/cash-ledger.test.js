@@ -280,3 +280,29 @@ test('cash ledger: no foreign key between the ledger tables and any other table'
   )).rows;
   assert.deepEqual(triggers, []);
 });
+
+test('cash ledger: the cash in bank of a year is typed in, cleared, and changes no balance', { skip }, async () => {
+  const year = await yearOf(2026);
+  assert.equal(year.cashInBank, null);
+  const saved = await office.put(`${API}/years/${year.id}/cash-in-bank`, { cashInBank: '25,400.50' });
+  assert.equal(saved.status, 200, JSON.stringify(saved.data));
+  assert.equal(saved.data.data.cashInBank, '25400.50');
+  assert.equal(saved.data.data.cashInBankBy, 'Ms. A Treasurer');
+  assert.ok(saved.data.data.cashInBankAt);
+  assert.equal(saved.data.data.endingBalance, year.endingBalance);
+  assert.equal(saved.data.data.beginningBalance, year.beginningBalance);
+  assert.equal((await office.put(`${API}/years/${year.id}/cash-in-bank`, { cashInBank: '0' })).data.data.cashInBank, '0.00');
+  for (const bad of ['abc', '-5', '1.234']) assert.equal((await office.put(`${API}/years/${year.id}/cash-in-bank`, { cashInBank: bad })).status, 400);
+  assert.equal((await office.put(`${API}/years/999999/cash-in-bank`, { cashInBank: '1' })).status, 404);
+  assert.equal((await new Client().put(`${API}/years/${year.id}/cash-in-bank`, { cashInBank: '1' })).status, 401);
+
+  assert.equal((await office.patch(`${API}/years/${year.id}`, { isClosed: true })).status, 200);
+  const closed = await office.put(`${API}/years/${year.id}/cash-in-bank`, { cashInBank: '1' });
+  assert.equal(closed.status, 409);
+  assert.match(closed.data.message, /2026 is closed/);
+  assert.equal((await office.patch(`${API}/years/${year.id}`, { isClosed: false })).status, 200);
+
+  const audit = (await pool.query(`SELECT old_values, new_values FROM ledger_audit WHERE action = 'CASH_IN_BANK' ORDER BY id`)).rows;
+  assert.deepEqual(audit.map((row) => [row.old_values.cashInBank, row.new_values.cashInBank]), [[null, '25400.50'], ['25400.50', '0.00']]);
+  assert.equal((await office.put(`${API}/years/${year.id}/cash-in-bank`, { cashInBank: '' })).data.data.cashInBank, null);
+});
