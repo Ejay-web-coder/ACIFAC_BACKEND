@@ -48,6 +48,18 @@ export function parsePagination(query, { defaultLimit = 25, maxLimit = 100 } = {
   return { page, limit, offset: (page - 1) * limit };
 }
 
+/**
+ * ?year=YYYY on a list of operations (the operation year picked under
+ * Settings > Annual Book): its first and last day, or null when no year was
+ * sent (every year, as before).
+ */
+export function parseYearFilter(value) {
+  if (value === undefined || value === null || value === '' || value === 'all') return null;
+  const year = Number(value);
+  if (!Number.isInteger(year) || year < 2000 || year > 2100) throw badRequest('Choose a year from 2000 to 2100.');
+  return { year, from: `${year}-01-01`, to: `${year}-12-31` };
+}
+
 export function paginationMeta(page, limit, total) {
   return { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) };
 }

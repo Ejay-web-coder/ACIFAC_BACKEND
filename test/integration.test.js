@@ -6037,3 +6037,40 @@ test('member ID cards: a random code in the QR, printing, reissue, lookup by sca
   assert.equal((await scan(code, rained)).status, 409);
   assert.equal(Number((await pool.query('SELECT COUNT(*) FROM activity_attendance WHERE activity_id = ANY($1::int[])', [[tomorrow, lastWeek, rained]])).rows[0].count), 0);
 });
+
+test('settings: AFS files of each year, for administrators only', { skip }, async () => {
+  const year = new Date().getFullYear() - 1;
+  const upload = (name, fields, bytes = Buffer.from('%PDF-1.7 audited')) => {
+    const form = new FormData();
+    form.append('file', new Blob([bytes], { type: name.endsWith('.png') ? 'image/png' : 'application/pdf' }), name);
+    for (const [key, value] of Object.entries(fields)) form.append(key, value);
+    return admin.request('POST', '/api/afs', { form });
+  };
+  assert.equal((await new Client().get('/api/afs')).status, 401, 'signed-out visitors are refused');
+
+  const statement = await upload('AFS signed.pdf', { year: String(year), title: 'Audited Financial Statement' });
+  assert.equal(statement.status, 201, JSON.stringify(statement.data));
+  assert.equal(statement.data.data.year, year);
+  const notes = await upload('Notes to FS.pdf', { year: String(year - 1) });
+  assert.equal(notes.data.data.title, 'Notes to FS', 'a blank title is the file name');
+  assert.equal((await upload('fake.pdf', { year: String(year) }, Buffer.from('not a pdf'))).status, 400);
+  assert.equal((await upload('future.pdf', { year: String(year + 2) })).status, 400);
+  assert.equal((await upload('big.pdf', { year: String(year) }, Buffer.concat([Buffer.from('%PDF-'), Buffer.alloc(4 * 1024 * 1024)]))).status, 400, 'more than 4 MB is refused');
+
+  const listed = (await admin.get('/api/afs')).data.data;
+  assert.deepEqual(listed.map((row) => [row.year, row.title]), [[year, 'Audited Financial Statement'], [year - 1, 'Notes to FS']]);
+  assert.equal((await admin.get(`/api/afs?year=${year - 1}`)).data.data.length, 1);
+  const file = await admin.request('GET', `/api/afs/${statement.data.data.id}/file`, { raw: true });
+  assert.equal(file.status, 200);
+  assert.equal(file.headers.get('content-type'), 'application/pdf');
+  assert.equal(Buffer.from(await file.arrayBuffer()).toString(), '%PDF-1.7 audited');
+
+  const moved = await admin.patch(`/api/afs/${notes.data.data.id}`, { year, title: 'Notes to Financial Statements' });
+  assert.equal(moved.status, 200);
+  assert.deepEqual([moved.data.data.year, moved.data.data.title], [year, 'Notes to Financial Statements']);
+  assert.equal((await admin.request('DELETE', `/api/afs/${statement.data.data.id}`)).status, 200);
+  assert.equal((await admin.request('GET', `/api/afs/${statement.data.data.id}/file`, { raw: true })).status, 404);
+  assert.deepEqual((await admin.get('/api/afs')).data.data.map((row) => row.id), [notes.data.data.id]);
+  const audit = (await pool.query(`SELECT action FROM audit_logs WHERE entity_type = 'audited_financial_statement' ORDER BY id`)).rows.map((row) => row.action);
+  assert.deepEqual(audit, ['AFS_UPLOADED', 'AFS_UPLOADED', 'AFS_UPDATED', 'AFS_DELETED']);
+});

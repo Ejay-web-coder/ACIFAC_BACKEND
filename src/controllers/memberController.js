@@ -2,7 +2,7 @@ import { query, withTransaction } from '../config/db.js';
 import { SQL_TODAY } from '../config/env.js';
 import { capitalChange, createAuditLog } from '../utils/audit.js';
 import { formatDateOnly, isValidDateOnly, todayDateOnly } from '../utils/dates.js';
-import { AppError, badRequest, cleanString, conflict, currentUserId, getRequestMeta, notFound, optionalString, paginationMeta, parseId, parsePagination } from '../utils/http.js';
+import { AppError, badRequest, cleanString, conflict, currentUserId, getRequestMeta, notFound, optionalString, paginationMeta, parseId, parsePagination, parseYearFilter } from '../utils/http.js';
 import { centsToString, parseMoneyInput, toCents } from '../utils/money.js';
 import { assertValidUpload, BUCKETS, removeFile, safeOriginalName, sendStoredFile, uploadFile } from '../services/storage.js';
 import { notifyMember } from '../services/notificationService.js';
@@ -847,13 +847,17 @@ export async function listSavingsRecords(req, res) {
   const where = `WHERE ${conditions.join(' AND ')}`;
   const from = `FROM savings_transactions st INNER JOIN members m ON m.id = st.member_id`;
   const deposit = `st.transaction_type = 'deposit'`;
+  // ?year= (the operation year) narrows the transactions listed only: the totals are balances and carry over.
+  const period = parseYearFilter(req.query.year);
+  const rowParams = period ? [...params, period.from, period.to] : params;
+  const rowWhere = period ? `${where} AND st.transaction_date BETWEEN $${params.length + 1}::date AND $${params.length + 2}::date` : where;
   const [rows, totals] = await Promise.all([
     query(
       `SELECT st.id, st.member_id AS "memberId", ${savingsMemberName} AS "memberName",
               m.member_number AS "memberNumber", ${savingsTypeLabel('st')} AS "type", st.amount, st.transaction_date AS "date", st.payment_method AS "paymentMethod",
               st.reference_number AS "reference", st.notes, st.created_at AS "createdAt"
-       ${from} ${where} ORDER BY st.transaction_date DESC, st.id DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
-      [...params, limit, offset]
+       ${from} ${rowWhere} ORDER BY st.transaction_date DESC, st.id DESC LIMIT $${rowParams.length + 1} OFFSET $${rowParams.length + 2}`,
+      [...rowParams, limit, offset]
     ),
     // totalAmount is the savings balance (deposits minus withdrawals); today and
     // thisMonth are the deposits made then.

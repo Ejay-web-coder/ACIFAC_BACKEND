@@ -2,7 +2,7 @@ import { query, withTransaction } from '../config/db.js';
 import { SQL_TODAY } from '../config/env.js';
 import { capitalChange, createAuditLog } from '../utils/audit.js';
 import { formatDateOnly, isValidDateOnly, todayDateOnly } from '../utils/dates.js';
-import { badRequest, cleanString, conflict, currentUserId, getRequestMeta, notFound, optionalString, paginationMeta, parseId, parsePagination } from '../utils/http.js';
+import { badRequest, cleanString, conflict, currentUserId, getRequestMeta, notFound, optionalString, paginationMeta, parseId, parsePagination, parseYearFilter } from '../utils/http.js';
 import { centsToString, parseMoneyInput, toCents } from '../utils/money.js';
 import { sendEmailSafely } from '../services/emailService.js';
 import { loanApplicationReceivedEmail, loanDecisionEmail, loanSubmittedEmail, paymentEmail } from '../services/emailTemplates.js';
@@ -361,6 +361,13 @@ function loanFilters(req) {
     params.push(status);
     conditions.push(`l.status = $${params.length}`);
   }
+  // ?year= (the operation year): the loans released in the year, and those released before it that
+  // are not paid yet (carried over).
+  const period = parseYearFilter(req.query.year);
+  if (period) {
+    params.push(period.from, period.to);
+    conditions.push(`(l.date_approved BETWEEN $${params.length - 1}::date AND $${params.length}::date OR (l.status <> 'paid' AND l.date_approved <= $${params.length}::date))`);
+  }
   return { where: conditions.length ? `WHERE ${conditions.join(' AND ')}` : '', params };
 }
 
@@ -368,23 +375,30 @@ export async function listLoans(req, res) {
   refreshLoanStatusesInBackground();
   const { page, limit, offset } = parsePagination(req.query, { defaultLimit: 25, maxLimit: 100 });
   const { where, params } = loanFilters(req);
+  // With a year, the loans released (totalLoans, totalDisbursed, totalPrincipal) and the payments
+  // collected are that year's; the active and overdue loans and the balance carry over.
+  const period = parseYearFilter(req.query.year);
+  const yearArgs = [period?.from ?? null, period?.to ?? null];
+  const released = `($1::date IS NULL OR date_approved BETWEEN $1::date AND $2::date)`;
+  const paidIn = `($1::date IS NULL OR payment_date BETWEEN $1::date AND $2::date)`;
   const [rows, count, summary] = await Promise.all([
     query(`${loanSelect} ${where} ORDER BY l.created_at DESC, l.id DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`, [...params, limit, offset]),
     query(`SELECT COUNT(*)::int AS total FROM loans l ${where}`, params),
     query(
-      `SELECT COUNT(*)::int AS "totalLoans",
+      `SELECT COUNT(*) FILTER (WHERE ${released})::int AS "totalLoans",
               COUNT(*) FILTER (WHERE status = 'active')::int AS "activeLoans",
               COUNT(*) FILTER (WHERE status = 'overdue')::int AS "overdueLoans",
-              COUNT(*) FILTER (WHERE status = 'paid')::int AS "paidLoans",
-              COALESCE(SUM(COALESCE(total_repayment, ROUND(amount + ROUND(amount * interest_rate / 100, 2), 2))), 0) AS "totalDisbursed",
-              COALESCE(SUM(amount), 0) AS "totalPrincipal",
+              COUNT(*) FILTER (WHERE status = 'paid' AND ${released})::int AS "paidLoans",
+              COALESCE(SUM(COALESCE(total_repayment, ROUND(amount + ROUND(amount * interest_rate / 100, 2), 2))) FILTER (WHERE ${released}), 0) AS "totalDisbursed",
+              COALESCE(SUM(amount) FILTER (WHERE ${released}), 0) AS "totalPrincipal",
               COALESCE(SUM(balance) FILTER (WHERE status IN ('active', 'overdue')), 0) AS "totalOutstanding",
-              (SELECT COALESCE(SUM(amount), 0) FROM loan_payments) AS "totalCollected",
-              (SELECT COALESCE(SUM(penalty_paid), 0) FROM loan_payments) AS "penaltiesCollected",
+              (SELECT COALESCE(SUM(amount), 0) FROM loan_payments WHERE ${paidIn}) AS "totalCollected",
+              (SELECT COALESCE(SUM(penalty_paid), 0) FROM loan_payments WHERE ${paidIn}) AS "penaltiesCollected",
               COALESCE(SUM(GREATEST(0, ${penaltyAccruedSql('loans', SQL_TODAY)} - COALESCE((SELECT SUM(lp.penalty_paid) FROM loan_payments lp WHERE lp.loan_id = loans.id), 0)))
                 FILTER (WHERE status IN ('active', 'overdue')), 0) AS "totalPenaltyDue",
               (SELECT COUNT(*)::int FROM loan_requests WHERE status = 'pending') AS "pendingRequests"
-       FROM loans`
+       FROM loans`,
+      yearArgs
     ),
   ]);
   return res.json({ success: true, loans: rows.rows, pagination: paginationMeta(page, limit, count.rows[0].total), summary: summary.rows[0] });
@@ -460,11 +474,18 @@ export async function listPayments(req, res) {
   const { page, limit, offset } = parsePagination(req.query, { defaultLimit: 25, maxLimit: 100 });
   const search = cleanString(req.query.search, 100);
   const params = [];
-  let where = '';
+  const conditions = [];
   if (search) {
     params.push(`%${search}%`);
-    where = `WHERE l.member_name ILIKE $1 OR l.loan_number ILIKE $1`;
+    conditions.push(`(l.member_name ILIKE $1 OR l.loan_number ILIKE $1)`);
   }
+  // ?year= (the operation year): the payments made in the year.
+  const period = parseYearFilter(req.query.year);
+  if (period) {
+    params.push(period.from, period.to);
+    conditions.push(`p.payment_date BETWEEN $${params.length - 1}::date AND $${params.length}::date`);
+  }
+  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
   const [rows, count] = await Promise.all([
     query(`${paymentSelect} ${where} ORDER BY p.payment_date DESC, p.id DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`, [...params, limit, offset]),
     query(`SELECT COUNT(*)::int AS total FROM loan_payments p JOIN loans l ON l.id = p.loan_id ${where}`, params),

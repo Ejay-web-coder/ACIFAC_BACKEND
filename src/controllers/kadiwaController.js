@@ -1,7 +1,7 @@
 import { query, withTransaction } from '../config/db.js';
 import { SQL_TODAY } from '../config/env.js';
 import { capitalChange, createAuditLog } from '../utils/audit.js';
-import { badRequest, cleanString, conflict, currentUserId, getRequestMeta, notFound, paginationMeta, parsePagination } from '../utils/http.js';
+import { badRequest, cleanString, conflict, currentUserId, getRequestMeta, notFound, paginationMeta, parsePagination, parseYearFilter } from '../utils/http.js';
 import { centsToString, parseMoneyInput, toCents } from '../utils/money.js';
 import { notifyAdmins, notifyUser } from '../services/notificationService.js';
 import { goodsForForm, parseExpenseLines, parseGoodsLines, presentSaleLines, salesReport } from '../services/kadiwaGoods.js';
@@ -262,16 +262,20 @@ export async function listVendorSales(req, res) {
   return res.json({ success: true, from, to, sales: sales.map(withLines) });
 }
 
-// GET /api/kadiwa?branch=all|<id>  The inventory, recent sales, today's totals and
-// the vendors' sales to review, for one branch or every branch.
+// GET /api/kadiwa?branch=all|<id>&year=YYYY  The inventory, recent sales, today's totals and
+// the vendors' sales to review, for one branch or every branch. With a year (the operation
+// year), the sales listed and the total net sales are that year's; the stock and the capital
+// carry over from year to year.
 export async function listKadiwaData(req, res) {
   const { page, limit, offset } = parsePagination(req.query, { defaultLimit: 50, maxLimit: 200 });
   const branchId = readBranchFilter(req.query.branch);
+  const period = parseYearFilter(req.query.year);
   const inBranch = (alias = '') => `($1::int IS NULL OR ${alias}branch_id = $1)`;
+  const inYear = (alias, a, b) => `($${a}::date IS NULL OR ${alias}sale_date BETWEEN $${a}::date AND $${b}::date)`;
   const [inventory, sales, count, summary, goods, pending, branches] = await Promise.all([
     query(`${inventorySelect} WHERE deleted_at IS NULL AND ${inBranch()} ORDER BY ${inventoryOrder}`, [branchId]),
-    query(`${salesSelect} WHERE s.status = 'completed' AND ${inBranch('s.')} ORDER BY ${salesOrder} LIMIT $2 OFFSET $3`, [branchId, limit, offset]),
-    query(`SELECT COUNT(*)::int AS total FROM kadiwa_sales WHERE status = 'completed' AND ${inBranch()}`, [branchId]),
+    query(`${salesSelect} WHERE s.status = 'completed' AND ${inBranch('s.')} AND ${inYear('s.', 4, 5)} ORDER BY ${salesOrder} LIMIT $2 OFFSET $3`, [branchId, limit, offset, period?.from ?? null, period?.to ?? null]),
+    query(`SELECT COUNT(*)::int AS total FROM kadiwa_sales WHERE status = 'completed' AND ${inBranch()} AND ${inYear('', 2, 3)}`, [branchId, period?.from ?? null, period?.to ?? null]),
     query(
       // Today: the goods sold (revenue), their cost and the expenses, and what is left (net income).
       `SELECT COUNT(*) FILTER (WHERE ${TODAY})::int AS "todaySales",
@@ -279,7 +283,7 @@ export async function listKadiwaData(req, res) {
               COALESCE(SUM(cost_of_goods) FILTER (WHERE ${TODAY}), 0) AS "todayCost",
               COALESCE(SUM(total_expenses) FILTER (WHERE ${TODAY}), 0) AS "todayExpenses",
               COALESCE(SUM(net_sales) FILTER (WHERE ${TODAY}), 0) AS "todayNetIncome",
-              COALESCE(SUM(net_sales) FILTER (WHERE status = 'completed'), 0) AS "totalNetSales",
+              COALESCE(SUM(net_sales) FILTER (WHERE status = 'completed' AND ${inYear('', 2, 3)}), 0) AS "totalNetSales",
               (SELECT COUNT(*)::int FROM kadiwa_inventory WHERE cost_price IS NULL AND deleted_at IS NULL AND ${inBranch()}) AS "missingCostItems",
               -- Stock at cost price, as the notebook totals it; selling price where no cost is set.
               (SELECT COALESCE(SUM(ROUND(stock * COALESCE(cost_price, price), 2)), 0) FROM kadiwa_inventory WHERE deleted_at IS NULL AND ${inBranch()}) AS "inventoryValue",
@@ -289,7 +293,7 @@ export async function listKadiwaData(req, res) {
               (SELECT COALESCE(SUM(capital), 0) FROM kadiwa_branches WHERE ($1::int IS NULL OR id = $1)) AS capital,
               (SELECT COALESCE(SUM(${capitalBalanceSql('cb')}), 0) FROM kadiwa_branches cb WHERE ($1::int IS NULL OR cb.id = $1)) AS "capitalBalance"
        FROM kadiwa_sales WHERE ${inBranch()}`,
-      [branchId]
+      [branchId, period?.from ?? null, period?.to ?? null]
     ),
     goodsForForm({ query }),
     query(`${salesSelect} WHERE s.status = 'pending' AND ${inBranch('s.')} ORDER BY s.created_at, s.id LIMIT 200`, [branchId]),
@@ -306,10 +310,13 @@ export async function listKadiwaSales(req, res) {
   const branchId = readBranchFilter(req.query.branch);
   let from = String(req.query.from || '');
   let to = String(req.query.to || '');
+  // With ?year= (the operation year), Overall is that year: its first sale to December 31 or today.
+  const period = overall ? parseYearFilter(req.query.year) : null;
   if (overall) {
-    to = todayDateOnly();
-    const first = (await query(`SELECT TO_CHAR(MIN(sale_date), 'YYYY-MM-DD') AS first FROM kadiwa_sales WHERE status = 'completed' AND ($1::int IS NULL OR branch_id = $1)`, [branchId])).rows[0].first;
-    from = first && first < to ? first : to;
+    const today = todayDateOnly();
+    to = period && period.to < today ? period.to : today;
+    const first = (await query(`SELECT TO_CHAR(MIN(sale_date), 'YYYY-MM-DD') AS first FROM kadiwa_sales WHERE status = 'completed' AND ($1::int IS NULL OR branch_id = $1) AND ($2::date IS NULL OR sale_date >= $2::date)`, [branchId, period?.from ?? null])).rows[0].first;
+    from = first && first < to ? first : (period && period.from <= to ? period.from : to);
   }
   if (!isValidDateOnly(from) || !isValidDateOnly(to) || from > to) throw badRequest('Choose a valid period: from and to as YYYY-MM-DD, from not after to.');
   if (!overall && (Date.parse(to) - Date.parse(from)) / 86400000 > 366) throw badRequest('Choose a period of at most one year.');

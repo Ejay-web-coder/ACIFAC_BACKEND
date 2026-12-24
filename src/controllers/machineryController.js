@@ -2,7 +2,7 @@ import { query, withTransaction } from '../config/db.js';
 import { SQL_TODAY } from '../config/env.js';
 import { createAuditLog } from '../utils/audit.js';
 import { formatDateOnly, isValidDateOnly, todayDateOnly } from '../utils/dates.js';
-import { badRequest, cleanString, conflict, currentUserId, forbidden, getRequestMeta, notFound, optionalString, paginationMeta, parseId, parsePagination } from '../utils/http.js';
+import { badRequest, cleanString, conflict, currentUserId, forbidden, getRequestMeta, notFound, optionalString, paginationMeta, parseId, parsePagination, parseYearFilter } from '../utils/http.js';
 import { centsToString, parseMoneyInput } from '../utils/money.js';
 import { notifyAdmins, notifyMember } from '../services/notificationService.js';
 import { sendEmailSafely } from '../services/emailService.js';
@@ -133,22 +133,30 @@ async function assertNoOverlap(client, machineryId, startDate, endDate, excludeR
   }
 }
 
+// ?year=YYYY (the operation year): the bookings listed are those that start in the year and those
+// that started before it and are not completed yet (carried over); the total operations and revenue
+// count the year only.
 export async function listMachineryData(req, res) {
   refreshRentalStatusesInBackground();
   const { page, limit, offset } = parsePagination(req.query, { defaultLimit: 50, maxLimit: 200 });
+  const period = parseYearFilter(req.query.year);
+  const yearArgs = [period?.from ?? null, period?.to ?? null];
+  const listed = (a, b, alias = '') => `($${a}::date IS NULL OR ${alias}start_date BETWEEN $${a}::date AND $${b}::date OR (${alias}status <> 'completed' AND ${alias}start_date <= $${b}::date))`;
+  const inYear = `($1::date IS NULL OR start_date BETWEEN $1::date AND $2::date)`;
   const [machinery, requests, operations, operationCount, summary] = await Promise.all([
     query(`${machinerySelect} ORDER BY id`),
     // Pending requests first, members' before non-members' (members come first).
     query(`${requestSelect} ORDER BY (r.status = 'pending') DESC, (r.status = 'pending' AND r.client_category = 'member') DESC, r.submitted_at DESC LIMIT 200`),
-    query(`${operationSelect} ORDER BY o.start_date DESC, o.id DESC LIMIT $1 OFFSET $2`, [limit, offset]),
-    query('SELECT COUNT(*)::int AS total FROM machinery_operations'),
+    query(`${operationSelect} WHERE ${listed(3, 4, 'o.')} ORDER BY o.start_date DESC, o.id DESC LIMIT $1 OFFSET $2`, [limit, offset, ...yearArgs]),
+    query(`SELECT COUNT(*)::int AS total FROM machinery_operations WHERE ${listed(1, 2)}`, yearArgs),
     query(
-      `SELECT COUNT(*)::int AS "totalOperations",
+      `SELECT COUNT(*) FILTER (WHERE ${inYear})::int AS "totalOperations",
               COUNT(*) FILTER (WHERE status = 'ongoing')::int AS "ongoingOperations",
               COUNT(*) FILTER (WHERE status = 'scheduled')::int AS "scheduledOperations",
-              COALESCE(SUM(rental_fee), 0) AS "totalRevenue",
+              COALESCE(SUM(rental_fee) FILTER (WHERE ${inYear}), 0) AS "totalRevenue",
               (SELECT COUNT(*)::int FROM rental_requests WHERE status = 'pending') AS "pendingRequests"
-       FROM machinery_operations`
+       FROM machinery_operations`,
+      yearArgs
     ),
   ]);
   return res.json({

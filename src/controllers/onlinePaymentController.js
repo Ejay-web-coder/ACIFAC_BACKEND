@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { query, withTransaction } from '../config/db.js';
 import { createAuditLog } from '../utils/audit.js';
 import { formatDateOnly, isValidDateOnly, todayDateOnly } from '../utils/dates.js';
-import { badRequest, cleanString, conflict, forbidden, getRequestMeta, currentUserId, notFound, paginationMeta, parseId, parsePagination } from '../utils/http.js';
+import { badRequest, cleanString, conflict, forbidden, getRequestMeta, currentUserId, notFound, paginationMeta, parseId, parsePagination, parseYearFilter } from '../utils/http.js';
 import { centsToString, parseMoneyInput, toCents } from '../utils/money.js';
 import { displayName } from '../utils/people.js';
 import { normalizePhilippineMobile } from '../utils/phone.js';
@@ -337,12 +337,17 @@ export async function listOnlinePayments(req, res) {
   const { page, limit, offset } = parsePagination(req.query, { defaultLimit: 20, maxLimit: 100 });
   const status = cleanString(req.query.status, 10) || 'pending';
   if (!['pending', 'approved', 'rejected', 'all'].includes(status)) throw badRequest('Status must be pending, approved, rejected or all.');
-  const where = status === 'all' ? '' : 'WHERE s.status = $3';
-  const params = status === 'all' ? [limit, offset] : [limit, offset, status];
+  // ?year= (the operation year): approved and rejected payments paid in the year; the waiting ones
+  // are always listed (they carry over until the office reviews them).
+  const period = parseYearFilter(req.query.year);
+  const inYear = (alias) => `(${alias}status = 'pending' OR $3::date IS NULL OR ${alias}paid_on BETWEEN $3::date AND $4::date)`;
+  const where = status === 'all' ? `WHERE ${inYear('s.')}` : `WHERE s.status = $5 AND ${inYear('s.')}`;
+  const yearArgs = [period?.from ?? null, period?.to ?? null];
+  const params = status === 'all' ? [limit, offset, ...yearArgs] : [limit, offset, ...yearArgs, status];
   const order = status === 'pending' ? 's.created_at, s.id' : 's.created_at DESC, s.id DESC';
   const [rows, counts] = await Promise.all([
     query(`${submissionSelect} ${where} ORDER BY ${order} LIMIT $1 OFFSET $2`, params),
-    query(`SELECT status, COUNT(*)::int AS count FROM payment_submissions GROUP BY status`),
+    query(`SELECT status, COUNT(*)::int AS count FROM payment_submissions WHERE (status = 'pending' OR $1::date IS NULL OR paid_on BETWEEN $1::date AND $2::date) GROUP BY status`, yearArgs),
   ]);
   const totals = Object.fromEntries(['pending', 'approved', 'rejected'].map((key) => [key, counts.rows.find((row) => row.status === key)?.count ?? 0]));
   const total = status === 'all' ? totals.pending + totals.approved + totals.rejected : totals[status];

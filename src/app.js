@@ -28,6 +28,10 @@ import { cashLedgerRoutes } from './cashLedger/routes.js';
 import { financialRecordBody, financialRecordRoutes } from './financialRecords/routes.js';
 // Patronage & Dividends entered per member (src/distributions, member_distribution_years / member_distributions).
 import { distributionRoutes } from './distributions/routes.js';
+// Annual Book: each year's operations saved (src/annualBook, annual_books).
+import { annualBookRoutes } from './annualBook/routes.js';
+// Audited Financial Statements uploaded per year (src/afs, audited_financial_statements).
+import { afsRoutes } from './afs/routes.js';
 import { flushPushOutbox, pushAfterResponse } from './services/pushService.js';
 import { refreshDuesReminders } from './services/dues.js';
 import { refreshLoyaltyMilestones } from './services/loyalty.js';
@@ -123,6 +127,8 @@ export function createApp() {
   app.use('/api/cash-ledger', cashLedgerRoutes);
   app.use('/api/financial-records', financialRecordRoutes);
   app.use('/api/distributions', distributionRoutes);
+  app.use('/api/annual-book', annualBookRoutes);
+  app.use('/api/afs', afsRoutes);
 
   app.use('/api', (req, res) => res.status(404).json({ success: false, message: 'Endpoint not found.' }));
   app.use(errorHandler);

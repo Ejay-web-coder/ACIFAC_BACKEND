@@ -15,6 +15,7 @@ import { machineryAnalytics, machineryRecommendations } from '../services/machin
 import { adviseOnCredit, creditFacts } from '../services/creditAdvice.js';
 import { kadiwaProductAnalytics } from '../services/kadiwaProducts.js';
 import { ledgerIncomeCents } from '../cashLedger/income.js';
+import { saveEndedYearIfMissing } from '../annualBook/controller.js';
 
 // The top share capital band starts at PHP 20,000. (The per-member limit is now
 // 10% of the cooperative's total share capital, see memberController.js.)
@@ -483,7 +484,13 @@ export async function listShareCapitalBandMembers(req, res) {
 export async function getDashboard(req, res) {
   refreshLoanStatusesInBackground();
   refreshRentalStatusesInBackground();
-  const [stats, shareCapitalLevels, activities, income, ledger] = await Promise.all([
+  // ?year=YYYY: the operation year picked under Settings > Annual Book (this year when left out).
+  // The Net Income of Operation and the Overall Income count that year only, so they start at zero
+  // each January 1; the capital, share capital, savings and loans are balances and carry over.
+  const thisYear = Number(todayDateOnly().slice(0, 4));
+  const year = req.query.year === undefined || req.query.year === '' ? thisYear : Number(req.query.year);
+  if (!Number.isInteger(year) || year < 2000 || year > 2100) throw badRequest('Choose a year from 2000 to 2100.');
+  const [stats, shareCapitalLevels, activities, allTimeIncome, income, ledger] = await Promise.all([
     // The counts after "outstandingLoans" are what needs the admin's attention now.
     query(`
       SELECT
@@ -531,10 +538,14 @@ export async function getDashboard(req, res) {
         (SELECT 'sale-' || id, 'Store', 'Kadiwa sale recorded by ' || encoder_name || ': PHP ' || to_char(net_sales, 'FM999,999,990.00'), created_at FROM kadiwa_sales WHERE status = 'completed' ORDER BY created_at DESC LIMIT 5)
       ) recent ORDER BY at DESC LIMIT 5
     `),
-    // All time; see services/netIncome.js for what is counted.
+    // All time, for the capital (cash held); see services/netIncome.js for what is counted.
     netIncomeCents(),
-    // Overall income: this year's Cash Ledger receipts minus disbursements (cashLedger/income.js).
-    ledgerIncomeCents(Number(todayDateOnly().slice(0, 4))),
+    // The year's, for the Net Income of Operation.
+    netIncomeCents({ from: `${year}-01-01`, to: `${year}-12-31` }),
+    // Overall income: the year's Cash Ledger receipts minus disbursements (cashLedger/income.js).
+    ledgerIncomeCents(year),
+    // The year that ended goes into the Annual Book the first time the app is used after it.
+    saveEndedYearIfMissing(),
   ]);
   const row = stats.rows[0];
   // The statutory funds set aside from that net income and what is shared out (none when there is no net income).
@@ -562,19 +573,21 @@ export async function getDashboard(req, res) {
           { key: 'shareCapital', label: 'Share Capital', amount: toCents(row.shareCapital) },
           { key: 'savings', label: 'Savings', amount: toCents(row.savings) },
           { key: 'loans', label: 'Loans (collected - released)', amount: toCents(row.loanCash) },
-          { key: 'machinery', label: 'Machinery', amount: income.parts.machinery },
-          { key: 'kadiwa', label: 'Kadiwa Store', amount: income.parts.kadiwa },
-          { key: 'trucking', label: 'Trucking', amount: income.parts.trucking },
+          { key: 'machinery', label: 'Machinery', amount: allTimeIncome.parts.machinery },
+          { key: 'kadiwa', label: 'Kadiwa Store', amount: allTimeIncome.parts.kadiwa },
+          { key: 'trucking', label: 'Trucking', amount: allTimeIncome.parts.trucking },
           { key: 'kadiwaCapital', label: 'Kadiwa Store puhunan (out)', amount: -toCents(row.kadiwaCapital) },
-          { key: 'others', label: 'Others', amount: income.parts.others },
+          { key: 'others', label: 'Others', amount: allTimeIncome.parts.others },
         ];
         return { total: centsToNumber(parts.reduce((sum, part) => sum + part.amount, 0)), parts: parts.map((part) => ({ ...part, amount: centsToNumber(part.amount) })) };
       })(),
+      year,
       netIncome: centsToNumber(income.total),
       overallIncome: { year: ledger.year, exists: ledger.exists, receipts: centsToNumber(ledger.receipts), disbursements: centsToNumber(ledger.disbursements), net: centsToNumber(ledger.net) },
       netIncomeBreakdown: Object.fromEntries(Object.entries(income.parts).map(([key, cents]) => [key, centsToNumber(cents)])),
-      // Others (in the net income and the capital) by source.
+      // Others by source: the year's (Net Income of Operation) and all time (Capital).
       othersBreakdown: Object.fromEntries(Object.entries(income.others).map(([key, cents]) => [key, centsToNumber(cents)])),
+      capitalOthersBreakdown: Object.fromEntries(Object.entries(allTimeIncome.others).map(([key, cents]) => [key, centsToNumber(cents)])),
       statutoryFunds: distribution.funds.map(({ key, label, percent, amount }) => ({ key, label, percent, amount: centsToNumber(amount) })),
       // What is left is shared out to the members: half as dividends on share
       // capital, half as patronage refunds (35% of the net income each).
