@@ -2,13 +2,16 @@
 // running balance), a module of its own. It reads and writes only the ledger_*
 // tables and keeps its own history in ledger_audit. Only income.js is read
 // from outside (the dashboard's Overall Income and the Patronage & Dividends
-// pools), and it only reads. Debit, credit, balances and totals are never stored: the web app
+// pools), and it only reads; the dashboard also calls carry.js's startLedgerYear
+// (the new year on January 1). The ending balance of a year is the beginning
+// balance of the next (carry.js). Debit, credit, balances and totals are never stored: the web app
 // adds them up from the lines, and the year totals here are summed in SQL.
 import { query, withTransaction } from '../config/db.js';
 import { badRequest, cleanString, conflict, currentUserId, notFound, parseId } from '../utils/http.js';
 import { centsToString, toCents } from '../utils/money.js';
 import { recorderName } from '../utils/people.js';
 import { CATEGORY_TYPES, ENTRY_TYPES, cleanText, numberKey, parseAmountCents, validateEntry } from './validation.js';
+import { carryBalances, endingBefore, startLedgerYear } from './carry.js';
 
 const MAX_IMPORT_ENTRIES = 5000;
 
@@ -22,7 +25,7 @@ async function audit(client, req, { entryId = null, action, oldValues = null, ne
 }
 
 const YEAR_SELECT = `
-  SELECT y.id, y.year, y.beginning_balance::text AS "beginningBalance", y.is_closed AS "isClosed",
+  SELECT y.id, y.year, y.beginning_balance::text AS "beginningBalance", y.beginning_carried AS "beginningCarried", y.is_closed AS "isClosed",
          y.cash_in_bank::text AS "cashInBank", y.cash_in_bank_at AS "cashInBankAt", y.cash_in_bank_by AS "cashInBankBy",
          (SELECT COUNT(*) FROM ledger_entries e WHERE e.year_id = y.id)::int AS "entryCount",
          COALESCE(t.receipts, 0)::text AS receipts, COALESCE(t.disbursements, 0)::text AS disbursements,
@@ -44,7 +47,7 @@ const ENTRY_SELECT = `
   FROM ledger_entries e`;
 
 async function lockYear(client, yearId) {
-  const year = (await client.query('SELECT id, year, beginning_balance::text AS beginning_balance, is_closed FROM ledger_years WHERE id = $1 FOR UPDATE', [yearId])).rows[0];
+  const year = (await client.query('SELECT id, year, beginning_balance::text AS beginning_balance, beginning_carried, is_closed FROM ledger_years WHERE id = $1 FOR UPDATE', [yearId])).rows[0];
   if (!year) throw notFound('Year not found.');
   return year;
 }
@@ -91,13 +94,16 @@ const loadEntry = async (client, id) => (await client.query(`${ENTRY_SELECT} WHE
 // ---------- years ----------
 
 // GET /api/cash-ledger/years : every year with its totals, newest first.
+// On January 1 the new year is added first, carried from the ending balance of the year before.
 export async function listYears(req, res) {
+  await startLedgerYear();
   const rows = (await query(`${YEAR_SELECT} ORDER BY y.year DESC`)).rows;
   return res.json({ success: true, data: rows });
 }
 
 // POST /api/cash-ledger/years { year, beginningBalance? }
-// Without a beginning balance it is the ending balance of the year before (0 for the first year).
+// Without a beginning balance it is the ending balance of the year before, carried (kept in step
+// with it); 0 for the first year.
 export async function createYear(req, res) {
   const year = Number(req.body?.year);
   if (!Number.isInteger(year) || year < 2000 || year > 2100) throw badRequest('Enter a year from 2000 to 2100.');
@@ -107,19 +113,21 @@ export async function createYear(req, res) {
 
   const row = await withTransaction(async (client) => {
     if ((await client.query('SELECT 1 FROM ledger_years WHERE year = $1', [year])).rowCount) throw conflict(`${year} is already in the ledger.`);
-    let beginning = given;
-    if (beginning === null) {
-      const previous = (await client.query(`${YEAR_SELECT} WHERE y.year < $1 ORDER BY y.year DESC LIMIT 1`, [year])).rows[0];
-      beginning = previous ? toCents(previous.endingBalance) : 0;
-    }
-    const id = (await client.query('INSERT INTO ledger_years (year, beginning_balance) VALUES ($1, $2::numeric) RETURNING id', [year, centsToString(beginning)])).rows[0].id;
-    await audit(client, req, { action: 'YEAR_ADDED', newValues: { year, beginningBalance: centsToString(beginning) } });
+    const previousEnding = given === null ? await endingBefore(client, year) : null;
+    const beginning = given ?? previousEnding ?? 0;
+    const carried = given === null && previousEnding !== null;
+    const id = (await client.query('INSERT INTO ledger_years (year, beginning_balance, beginning_carried) VALUES ($1, $2::numeric, $3) RETURNING id', [year, centsToString(beginning), carried])).rows[0].id;
+    await audit(client, req, { action: 'YEAR_ADDED', newValues: { year, beginningBalance: centsToString(beginning), ...(carried ? { from: 'ending balance of the year before' } : {}) } });
+    // A year added between two others: a carried year after it now carries from it.
+    await carryBalances(client, req);
     return (await client.query(`${YEAR_SELECT} WHERE y.id = $1`, [id])).rows[0];
   });
   return res.status(201).json({ success: true, data: row, message: `${year} added.` });
 }
 
-// PATCH /api/cash-ledger/years/:id { beginningBalance?, isClosed? }
+// PATCH /api/cash-ledger/years/:id { beginningBalance?, beginningCarried?, isClosed? }
+// A beginning balance typed in stays as typed; beginningCarried: true makes it the ending
+// balance of the year before again (kept in step).
 export async function updateYear(req, res) {
   const id = parseId(req.params.id, 'year ID');
   const body = req.body ?? {};
@@ -131,6 +139,15 @@ export async function updateYear(req, res) {
       if (cents === null) throw badRequest('Enter the beginning balance as an amount with at most two decimals.');
       refuseClosed(year);
       if (cents !== toCents(year.beginning_balance)) changes.beginningBalance = centsToString(cents);
+      if (year.beginning_carried) changes.beginningCarried = false;
+    }
+    if (body.beginningCarried !== undefined && body.beginningBalance === undefined) {
+      if (typeof body.beginningCarried !== 'boolean') throw badRequest('beginningCarried must be true or false.');
+      if (body.beginningCarried !== year.beginning_carried) {
+        refuseClosed(year);
+        if (body.beginningCarried && (await endingBefore(client, year.year)) === null) throw badRequest(`${year.year} is the first year in the ledger: there is no ending balance to carry. Type its beginning balance.`);
+        changes.beginningCarried = body.beginningCarried;
+      }
     }
     if (body.isClosed !== undefined) {
       if (typeof body.isClosed !== 'boolean') throw badRequest('isClosed must be true or false.');
@@ -138,13 +155,17 @@ export async function updateYear(req, res) {
     }
     if (Object.keys(changes).length) {
       await client.query(
-        `UPDATE ledger_years SET beginning_balance = COALESCE($2::numeric, beginning_balance), is_closed = COALESCE($3, is_closed), updated_at = NOW() WHERE id = $1`,
-        [id, changes.beginningBalance ?? null, changes.isClosed ?? null]
+        `UPDATE ledger_years SET beginning_balance = COALESCE($2::numeric, beginning_balance), is_closed = COALESCE($3, is_closed),
+           beginning_carried = COALESCE($4, beginning_carried), updated_at = NOW() WHERE id = $1`,
+        [id, changes.beginningBalance ?? null, changes.isClosed ?? null, changes.beginningCarried ?? null]
       );
       const action = changes.isClosed === true ? 'YEAR_CLOSED' : changes.isClosed === false ? 'YEAR_REOPENED' : 'YEAR_UPDATED';
       await audit(client, req, {
-        action, oldValues: { year: year.year, beginningBalance: year.beginning_balance, isClosed: year.is_closed }, newValues: { year: year.year, ...changes },
+        action, oldValues: { year: year.year, beginningBalance: year.beginning_balance, beginningCarried: year.beginning_carried, isClosed: year.is_closed }, newValues: { year: year.year, ...changes },
       });
+      // Carried again: its beginning balance is set now. Changed: the carried years after it follow.
+      // Reopened: a carried year catches up with the year before.
+      await carryBalances(client, req);
     }
     return (await client.query(`${YEAR_SELECT} WHERE y.id = $1`, [id])).rows[0];
   });
@@ -182,6 +203,7 @@ export async function deleteYear(req, res) {
     if ((await client.query('SELECT 1 FROM ledger_imports WHERE year_id = $1 LIMIT 1', [id])).rowCount) throw conflict(`${year.year} has an import in its history and cannot be removed.`);
     await client.query('DELETE FROM ledger_years WHERE id = $1', [id]);
     await audit(client, req, { action: 'YEAR_REMOVED', oldValues: { year: year.year, beginningBalance: year.beginning_balance } });
+    await carryBalances(client, req);
   });
   return res.json({ success: true, message: 'Year removed.' });
 }
@@ -318,6 +340,7 @@ export async function createEntry(req, res) {
     await insertLines(client, id, clean.lines);
     const saved = await loadEntry(client, id);
     await audit(client, req, { entryId: id, action: 'CREATED', newValues: entryValues(saved, categories) });
+    await carryBalances(client, req);
     return saved;
   });
   return res.status(201).json({ success: true, data: entry, message: entry.entryType === 'receipt' ? 'Receipt saved.' : 'Disbursement saved.' });
@@ -350,6 +373,7 @@ export async function updateEntry(req, res) {
     await insertLines(client, id, clean.lines);
     const saved = await loadEntry(client, id);
     await audit(client, req, { entryId: id, action: 'UPDATED', oldValues: entryValues(before, categories), newValues: entryValues(saved, categories) });
+    await carryBalances(client, req);
     return saved;
   });
   return res.json({ success: true, data: entry, message: 'Entry saved.' });
@@ -364,6 +388,7 @@ export async function deleteEntry(req, res) {
     const categories = await categoryMap(client);
     await client.query('DELETE FROM ledger_entries WHERE id = $1', [id]);
     await audit(client, req, { entryId: id, action: 'DELETED', oldValues: entryValues(before, categories) });
+    await carryBalances(client, req);
   });
   return res.json({ success: true, message: 'Entry deleted.' });
 }
@@ -478,13 +503,15 @@ export async function createImport(req, res) {
       receipts: centsToString(receiptsCents),
       disbursements: centsToString(disbursementsCents),
       previousBeginningBalance: previousBeginning,
+      previousBeginningCarried: Boolean(year.beginning_carried),
       beginningBalanceSet: beginningSet,
     };
     const importId = (await client.query(
       'INSERT INTO ledger_imports (year_id, file_name, entry_count, summary, imported_by) VALUES ($1, $2, $3, $4, $5) RETURNING id',
       [yearId, fileName, clean.length, JSON.stringify(summary), who]
     )).rows[0].id;
-    if (beginningSet) await client.query('UPDATE ledger_years SET beginning_balance = $2::numeric, updated_at = NOW() WHERE id = $1', [yearId, beginningSet]);
+    // A beginning balance the file sets is typed (no longer carried).
+    if (beginningSet) await client.query('UPDATE ledger_years SET beginning_balance = $2::numeric, beginning_carried = FALSE, updated_at = NOW() WHERE id = $1', [yearId, beginningSet]);
 
     // All entries in one statement, in the order sent: the ids follow that order, so
     // entries on the same date keep the file's order. Then all their lines.
@@ -507,6 +534,7 @@ export async function createImport(req, res) {
     }));
     await client.query('INSERT INTO ledger_entry_lines (entry_id, category_id, amount) SELECT * FROM unnest($1::int[], $2::int[], $3::numeric[])', [lineEntry, lineCategory, lineAmount]);
     await audit(client, req, { action: 'IMPORTED', newValues: { importId, fileName, year: year.year, ...summary, file: undefined } });
+    await carryBalances(client, req);
     return (await client.query(`${IMPORT_SELECT} WHERE i.id = $1`, [importId])).rows[0];
   });
   return res.status(201).json({ success: true, data: result, message: `${result.entryCount} entries imported.` });
@@ -527,9 +555,12 @@ export async function undoImport(req, res) {
     const removed = (await client.query('DELETE FROM ledger_entries WHERE import_id = $1', [id])).rowCount;
     const set = row.summary?.beginningBalanceSet;
     const restored = set && toCents(set) === toCents(year.beginning_balance) ? row.summary.previousBeginningBalance : null;
-    if (restored !== null && restored !== undefined) await client.query('UPDATE ledger_years SET beginning_balance = $2::numeric, updated_at = NOW() WHERE id = $1', [year.id, restored]);
+    if (restored !== null && restored !== undefined) {
+      await client.query('UPDATE ledger_years SET beginning_balance = $2::numeric, beginning_carried = $3, updated_at = NOW() WHERE id = $1', [year.id, restored, row.summary.previousBeginningCarried === true]);
+    }
     await client.query('UPDATE ledger_imports SET undone_at = NOW(), undone_by = $2 WHERE id = $1', [id, recorderName(req.user)]);
     await audit(client, req, { action: 'IMPORT_UNDONE', newValues: { importId: id, fileName: row.file_name, year: year.year, entriesRemoved: removed, beginningBalanceRestored: restored ?? null } });
+    await carryBalances(client, req);
     return { removed };
   });
   return res.json({ success: true, data: result, message: `Import undone: ${result.removed} ${result.removed === 1 ? 'entry' : 'entries'} removed.` });

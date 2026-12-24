@@ -16,6 +16,7 @@ import { adviseOnCredit, creditFacts } from '../services/creditAdvice.js';
 import { kadiwaProductAnalytics } from '../services/kadiwaProducts.js';
 import { ledgerIncomeCents } from '../cashLedger/income.js';
 import { saveEndedYearIfMissing } from '../annualBook/controller.js';
+import { startLedgerYear } from '../cashLedger/carry.js';
 
 // The top share capital band starts at PHP 20,000. (The per-member limit is now
 // 10% of the cooperative's total share capital, see memberController.js.)
@@ -490,6 +491,8 @@ export async function getDashboard(req, res) {
   const thisYear = Number(todayDateOnly().slice(0, 4));
   const year = req.query.year === undefined || req.query.year === '' ? thisYear : Number(req.query.year);
   if (!Number.isInteger(year) || year < 2000 || year > 2100) throw badRequest('Choose a year from 2000 to 2100.');
+  // On January 1 the Cash Ledger's new year is added first, from the ending balance of the year before.
+  await startLedgerYear();
   const [stats, shareCapitalLevels, activities, allTimeIncome, income, ledger] = await Promise.all([
     // The counts after "outstandingLoans" are what needs the admin's attention now.
     query(`

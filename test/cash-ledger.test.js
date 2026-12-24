@@ -281,6 +281,73 @@ test('cash ledger: no foreign key between the ledger tables and any other table'
   assert.deepEqual(triggers, []);
 });
 
+test('cash ledger: the ending balance of a year is the beginning balance of the next, kept in step', { skip }, async () => {
+  const { startLedgerYear } = await import('../src/cashLedger/carry.js');
+  const cat = await categoriesByName();
+  const y2026 = await yearOf(2026);
+  // 2027 was added without a beginning balance (above): carried from 2026.
+  let y2027 = await yearOf(2027);
+  assert.equal(y2027.beginningCarried, true);
+  assert.equal(y2026.beginningCarried, false, 'the first year is typed');
+  assert.equal(y2027.beginningBalance, y2026.endingBalance);
+  const receipt = async (year, orNo, amount) => {
+    const response = await office.post(`${API}/entries`, { yearId: year.id, entryDate: `${year.year}-12-30`, entryType: 'receipt', particulars: 'Carry test', orNo, lines: [{ categoryId: cat.get('Grants').id, amount }] });
+    assert.equal(response.status, 201, JSON.stringify(response.data));
+    return response.data.data.id;
+  };
+
+  // A late 2026 receipt: 2027 begins with the new ending balance of 2026.
+  const late = await receipt(y2026, '7001', '100');
+  y2027 = await yearOf(2027);
+  assert.equal(cents(y2027.beginningBalance), cents(y2026.endingBalance) + 10000);
+  assert.equal(y2027.beginningBalance, (await yearOf(2026)).endingBalance);
+  const carriedAudit = (await pool.query(`SELECT new_values FROM ledger_audit WHERE action = 'BEGINNING_CARRIED' ORDER BY id DESC LIMIT 1`)).rows[0];
+  assert.equal(carriedAudit.new_values.year, 2027);
+  assert.equal(carriedAudit.new_values.from, 'ending balance of 2026');
+
+  // Typed: it stays as typed.
+  let patched = await office.patch(`${API}/years/${y2027.id}`, { beginningBalance: '5000' });
+  assert.equal(patched.status, 200, JSON.stringify(patched.data));
+  assert.equal(patched.data.data.beginningCarried, false);
+  const typedAgain = await receipt(y2026, '7002', '50');
+  assert.equal((await yearOf(2027)).beginningBalance, '5000.00');
+  // Carried again: back to the ending balance of 2026, which includes both receipts.
+  patched = await office.patch(`${API}/years/${y2027.id}`, { beginningCarried: true });
+  assert.equal(patched.data.data.beginningCarried, true);
+  assert.equal(patched.data.data.beginningBalance, (await yearOf(2026)).endingBalance);
+  // The first year has nothing to carry.
+  assert.equal((await office.patch(`${API}/years/${y2026.id}`, { beginningCarried: true })).status, 400);
+
+  // A closed year is left as it is, and catches up when reopened.
+  assert.equal((await office.patch(`${API}/years/${y2027.id}`, { isClosed: true })).status, 200);
+  const beforeDelete = (await yearOf(2027)).beginningBalance;
+  assert.equal((await office.delete(`${API}/entries/${typedAgain}`)).status, 200);
+  assert.equal((await yearOf(2027)).beginningBalance, beforeDelete);
+  assert.equal((await office.patch(`${API}/years/${y2027.id}`, { isClosed: false })).status, 200);
+  assert.equal((await yearOf(2027)).beginningBalance, (await yearOf(2026)).endingBalance);
+
+  // January 1: the new year is added by itself from the ending balance of the year before, once.
+  const added = await startLedgerYear({ year: 2028 });
+  assert.equal(added.year, 2028);
+  assert.equal(added.beginningBalance, (await yearOf(2027)).endingBalance);
+  assert.equal((await yearOf(2028)).beginningCarried, true);
+  assert.equal(await startLedgerYear({ year: 2028 }), null);
+  assert.equal(await startLedgerYear({ year: 2031 }), null, 'not when the year before is not in the ledger');
+  assert.equal(await yearOf(2031), undefined);
+  // A change in 2026 runs on through 2027 into 2028.
+  const chained = await receipt(y2026, '7003', '25');
+  assert.equal((await yearOf(2028)).beginningBalance, (await yearOf(2027)).endingBalance);
+  assert.equal((await yearOf(2027)).beginningBalance, (await yearOf(2026)).endingBalance);
+  const system = (await pool.query(`SELECT user_name, new_values FROM ledger_audit WHERE action = 'YEAR_ADDED' ORDER BY id DESC LIMIT 1`)).rows[0];
+  assert.equal(system.user_name, 'System');
+  assert.equal(system.new_values.year, 2028);
+
+  // Leave the ledger as it was.
+  for (const id of [late, chained]) assert.equal((await office.delete(`${API}/entries/${id}`)).status, 200);
+  assert.equal((await office.delete(`${API}/years/${(await yearOf(2028)).id}`)).status, 200);
+  assert.equal((await yearOf(2027)).beginningBalance, y2026.endingBalance);
+});
+
 test('cash ledger: the cash in bank of a year is typed in, cleared, and changes no balance', { skip }, async () => {
   const year = await yearOf(2026);
   assert.equal(year.cashInBank, null);
