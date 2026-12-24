@@ -1,7 +1,8 @@
 // Cash Ledger: the office's cash book (receipts and disbursements with a
 // running balance), a module of its own. It reads and writes only the ledger_*
-// tables and keeps its own history in ledger_audit; nothing else in the system
-// reads them. Debit, credit, balances and totals are never stored: the web app
+// tables and keeps its own history in ledger_audit. Only income.js is read
+// from outside (the dashboard's Overall Income and the Patronage & Dividends
+// pools), and it only reads. Debit, credit, balances and totals are never stored: the web app
 // adds them up from the lines, and the year totals here are summed in SQL.
 import { query, withTransaction } from '../config/db.js';
 import { badRequest, cleanString, conflict, currentUserId, notFound, parseId } from '../utils/http.js';

@@ -14,6 +14,7 @@ import { refreshRentalStatusesInBackground } from './machineryController.js';
 import { machineryAnalytics, machineryRecommendations } from '../services/machineryAnalytics.js';
 import { adviseOnCredit, creditFacts } from '../services/creditAdvice.js';
 import { kadiwaProductAnalytics } from '../services/kadiwaProducts.js';
+import { ledgerIncomeCents } from '../cashLedger/income.js';
 
 // The top share capital band starts at PHP 20,000. (The per-member limit is now
 // 10% of the cooperative's total share capital, see memberController.js.)
@@ -482,7 +483,7 @@ export async function listShareCapitalBandMembers(req, res) {
 export async function getDashboard(req, res) {
   refreshLoanStatusesInBackground();
   refreshRentalStatusesInBackground();
-  const [stats, shareCapitalLevels, activities, income] = await Promise.all([
+  const [stats, shareCapitalLevels, activities, income, ledger] = await Promise.all([
     // The counts after "outstandingLoans" are what needs the admin's attention now.
     query(`
       SELECT
@@ -532,6 +533,8 @@ export async function getDashboard(req, res) {
     `),
     // All time; see services/netIncome.js for what is counted.
     netIncomeCents(),
+    // Overall income: this year's Cash Ledger receipts minus disbursements (cashLedger/income.js).
+    ledgerIncomeCents(Number(todayDateOnly().slice(0, 4))),
   ]);
   const row = stats.rows[0];
   // The statutory funds set aside from that net income and what is shared out (none when there is no net income).
@@ -566,6 +569,7 @@ export async function getDashboard(req, res) {
         return { total: centsToNumber(parts.reduce((sum, part) => sum + part.amount, 0)), parts: parts.map((part) => ({ ...part, amount: centsToNumber(part.amount) })) };
       })(),
       netIncome: centsToNumber(income.total),
+      overallIncome: { year: ledger.year, exists: ledger.exists, receipts: centsToNumber(ledger.receipts), disbursements: centsToNumber(ledger.disbursements), net: centsToNumber(ledger.net) },
       netIncomeBreakdown: Object.fromEntries(Object.entries(income.parts).map(([key, cents]) => [key, centsToNumber(cents)])),
       // Others (in the net income and the capital) by source.
       othersBreakdown: Object.fromEntries(Object.entries(income.others).map(([key, cents]) => [key, centsToNumber(cents)])),

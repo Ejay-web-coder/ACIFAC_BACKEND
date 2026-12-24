@@ -1,6 +1,6 @@
 // Patronage & Dividends: the office enters, per member and year, the member's
-// total and the total of all members; the pool comes from the system (35% of
-// the year's net income for each kind) and the member's amount is
+// total and the total of all members; the pool comes from the Cash Ledger (35%
+// of the year's overall income, receipts minus disbursements, for each kind) and the member's amount is
 // pool / all members' total x member's total. See sql/084_member_distributions.sql.
 import { query, withTransaction } from '../config/db.js';
 import { createAuditLog } from '../utils/audit.js';
@@ -8,7 +8,8 @@ import { todayDateOnly } from '../utils/dates.js';
 import { badRequest, currentUserId, getRequestMeta, notFound, parseId } from '../utils/http.js';
 import { centsToString, parseMoneyInput, toCents } from '../utils/money.js';
 import { recorderName } from '../utils/people.js';
-import { centsToNumber, netIncomeCents } from '../services/netIncome.js';
+import { centsToNumber } from '../services/netIncome.js';
+import { ledgerIncomeCents } from '../cashLedger/income.js';
 import { computeDividend } from '../services/dividends.js';
 import { KINDS, memberDistribution } from './calculate.js';
 
@@ -41,15 +42,23 @@ function parseTotals(body = {}, { needMember = true } = {}) {
   return { allCents, memberCents };
 }
 
-/** The year's net income and the two pools (35% each) as the system computes them now, in centavos. */
+/**
+ * The year's overall income from the Cash Ledger (receipts minus disbursements
+ * of that ledger year) and the two pools (35% each) taken from it now, in
+ * centavos. A year not in the ledger has no income, so both pools are 0.
+ */
 export async function systemPools(year) {
   const today = todayDateOnly();
   const yearComplete = year < Number(today.slice(0, 4));
   const from = `${year}-01-01`;
   const asOf = yearComplete ? `${year}-12-31` : today;
-  const income = await netIncomeCents({ from, to: asOf });
-  const result = computeDividend({ netIncomeCents: income.total, memberShareCents: 0, totalShareCents: 0 });
-  return { from, asOf, yearComplete, netIncome: income.total, pools: { patronage: result.patronageRefundPool, dividends: result.dividendPool } };
+  const ledger = await ledgerIncomeCents(year);
+  const result = computeDividend({ netIncomeCents: ledger.net, memberShareCents: 0, totalShareCents: 0 });
+  return {
+    from, asOf, yearComplete, netIncome: ledger.net,
+    ledger: { exists: ledger.exists, receipts: ledger.receipts, disbursements: ledger.disbursements },
+    pools: { patronage: result.patronageRefundPool, dividends: result.dividendPool },
+  };
 }
 
 // A member's total can never be more than the total of all members: the
@@ -115,6 +124,8 @@ export async function getDistributions(req, res) {
     success: true,
     data: {
       year, from: system.from, asOf: system.asOf, yearComplete: system.yearComplete, netIncome: centsToNumber(system.netIncome),
+      // Where the net income comes from: the Cash Ledger year (exists false when the ledger has no such year).
+      ledger: { exists: system.ledger.exists, receipts: centsToNumber(system.ledger.receipts), disbursements: centsToNumber(system.ledger.disbursements) },
       kinds: Object.fromEntries(Object.entries(KINDS).map(([kind, { label, percent }]) => [kind, {
         label, percent,
         systemPool: centsToNumber(system.pools[kind]),

@@ -1,5 +1,6 @@
 // Patronage refund and dividends entered per member (see sql/084_member_distributions.sql):
-//   pool             from the system: 35% of the year's net income for each kind
+//   pool             from the Cash Ledger: 35% of the year's overall income
+//                    (receipts minus disbursements) for each kind
 //   rate             = pool / total of all members (typed in)
 //   member's amount  = rate x the member's total (typed in)
 // The amount is pool x member / all, rounded half up to the centavo once, so it

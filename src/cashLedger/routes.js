@@ -4,12 +4,14 @@ import {
   createCategory, createEntry, createImport, createYear, deleteCategory, deleteEntry, deleteYear, entryHistory, getEntry, lastEntryOfPayee,
   listCategories, listEntries, listImports, listParticulars, listYears, reorderCategories, undoImport, updateCategory, updateEntry, updateYear,
 } from './controller.js';
+import { getIncome } from './income.js';
 
 // Cash Ledger (the office's cash book): administrators only. The whole module
 // is this folder, mounted once in src/app.js, and its ledger_* tables.
 export const cashLedgerRoutes = express.Router()
   .use(requireAuth, requireAdmin)
   .get('/years', listYears)
+  .get('/income', getIncome)
   .post('/years', createYear)
   .patch('/years/:id', updateYear)
   .delete('/years/:id', deleteYear)
