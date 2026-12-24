@@ -553,6 +553,7 @@ export async function getDashboard(req, res) {
       //   Share Capital  contributions          Savings  deposits - withdrawals
       //   Loans          payments - released    Machinery  fees collected + bag sales + other income - expenses
       //   Kadiwa Store   net sales (sales - expenses - cost of goods)
+      //   Trucking       the trucking record's net income (maintenance + coop share)
       //   Kadiwa puhunan the capital given to the store branches, out until returned
       //   Others         membership fees, absence fines and transfer fees collected, other income recorded
       // Every one of these is recorded in the audit log with its capital_change.
@@ -563,6 +564,7 @@ export async function getDashboard(req, res) {
           { key: 'loans', label: 'Loans (collected - released)', amount: toCents(row.loanCash) },
           { key: 'machinery', label: 'Machinery', amount: income.parts.machinery },
           { key: 'kadiwa', label: 'Kadiwa Store', amount: income.parts.kadiwa },
+          { key: 'trucking', label: 'Trucking', amount: income.parts.trucking },
           { key: 'kadiwaCapital', label: 'Kadiwa Store puhunan (out)', amount: -toCents(row.kadiwaCapital) },
           { key: 'others', label: 'Others', amount: income.parts.others },
         ];

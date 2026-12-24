@@ -3379,7 +3379,7 @@ test('dashboard and analytics use real data', { skip }, async () => {
   const { netIncome, netIncomeBreakdown: parts } = dashboard.data.stats;
   assert.equal(dashboard.data.stats.kadiwaRevenue, undefined);
   assert.equal(dashboard.data.stats.machineryOperations, undefined);
-  assert.equal(Math.round((parts.kadiwa + parts.machinery + parts.loans + parts.others) * 100), Math.round(netIncome * 100));
+  assert.equal(Math.round((parts.kadiwa + parts.machinery + parts.trucking + parts.loans + parts.others) * 100), Math.round(netIncome * 100));
   assert.equal(parts.kadiwa, analytics.data.summary.kadiwaNetSales);
   assert.equal(parts.loans, analytics.data.summary.interestCollected);
   assert.ok(parts.loans > 0, 'the loan payments in these tests include interest');
@@ -3406,14 +3406,14 @@ test('dashboard and analytics use real data', { skip }, async () => {
   assert.ok(Math.abs(Math.round(incomeShares[0].amount * 100) - Math.round(netCents * 0.35)) <= 1);
   // The Capital card: where the cooperative's money is, by module, and their total.
   const capital = dashboard.data.stats.capital;
-  assert.deepEqual(capital.parts.map((part) => part.key), ['shareCapital', 'savings', 'loans', 'machinery', 'kadiwa', 'others']);
+  assert.deepEqual(capital.parts.map((part) => part.key), ['shareCapital', 'savings', 'loans', 'machinery', 'kadiwa', 'trucking', 'kadiwaCapital', 'others']);
   const byKey = Object.fromEntries(capital.parts.map((part) => [part.key, part.amount]));
   const sql = (await pool.query(`SELECT
       (SELECT COALESCE(SUM(sc.amount), 0) FROM share_contributions sc JOIN members m ON m.id = sc.member_id WHERE m.status <> 'archived') AS shares,
       (SELECT COALESCE(SUM(CASE WHEN transaction_type = 'withdrawal' THEN -amount ELSE amount END), 0) FROM savings_transactions) AS savings,
       (SELECT COALESCE(SUM(amount), 0) FROM loan_payments) - (SELECT COALESCE(SUM(amount), 0) FROM loans) AS loans`)).rows[0];
   assert.deepEqual([byKey.shareCapital, byKey.savings, byKey.loans], [Number(sql.shares), Number(sql.savings), Number(sql.loans)]);
-  assert.deepEqual([byKey.machinery, byKey.kadiwa], [parts.machinery, parts.kadiwa], 'the same cash as in the net income');
+  assert.deepEqual([byKey.machinery, byKey.kadiwa, byKey.trucking], [parts.machinery, parts.kadiwa, parts.trucking], 'the same cash as in the net income');
   assert.equal(Math.round(capital.total * 100), capital.parts.reduce((sum, part) => sum + Math.round(part.amount * 100), 0));
 
   // Others: membership fees, absence fines and transfer fees collected, and other income the office records.

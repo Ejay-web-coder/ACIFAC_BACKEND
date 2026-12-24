@@ -1,6 +1,7 @@
 import { query } from '../config/db.js';
 import { SQL_TODAY } from '../config/env.js';
 import { centsToString, toCents } from '../utils/money.js';
+import { truckingNetIncomeCents } from './truckingIncome.js';
 
 // The cooperative's net income from its three income-earning modules, each
 // already net of its own expenses, between from and to (YYYY-MM-DD, inclusive;
@@ -10,6 +11,9 @@ import { centsToString, toCents } from '../utils/money.js';
 //                      recorded as a service counts once, as the service) + service
 //                      fees collected + harvest bags (hunos) sold under Bag
 //                      Sales, by sale date + other income - machinery expenses
+//   Trucking           the NET INCOME of the trucking record saved under
+//                      Operations > Trucking (maintenance + coop share of each
+//                      trip; see services/truckingIncome.js), by trip date
 //   Loans & Payments   interest and late penalties collected (principal repaid
 //                      is not income)
 //   Others             membership fees written on the members' forms (paid,
@@ -55,13 +59,16 @@ const NET_INCOME_SQL = `
  * (membershipFees, duesFines, recorded).
  */
 export async function netIncomeCents({ from = null, to = null } = {}, db = { query }) {
-  const row = (await db.query(NET_INCOME_SQL, [from, to])).rows[0];
+  const [row, trucking] = await Promise.all([
+    db.query(NET_INCOME_SQL, [from, to]).then((result) => result.rows[0]),
+    truckingNetIncomeCents({ from, to }, db),
+  ]);
   const kadiwa = toCents(row.kadiwa);
   const machinery = toCents(row.rentalFees) + toCents(row.serviceFees) + toCents(row.bagSales) + toCents(row.otherIncome) - toCents(row.expenses);
   const loans = toCents(row.loanInterest) + toCents(row.loanPenalties);
   const others = { membershipFees: toCents(row.membershipFees), duesFines: toCents(row.duesFines), recorded: toCents(row.recordedOther) };
   const othersTotal = others.membershipFees + others.duesFines + others.recorded;
-  return { total: kadiwa + machinery + loans + othersTotal, parts: { kadiwa, machinery, loans, others: othersTotal }, others };
+  return { total: kadiwa + machinery + trucking + loans + othersTotal, parts: { kadiwa, machinery, trucking, loans, others: othersTotal }, others };
 }
 
 export const centsToNumber = (cents) => Number(centsToString(cents));
