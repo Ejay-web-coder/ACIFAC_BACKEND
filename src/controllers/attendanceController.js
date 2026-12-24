@@ -7,7 +7,7 @@ import {
   ACTIVITY_CATEGORIES, ACTIVITY_STATUSES, ATTENDANCE_STATUSES, ATTENDED_STATUSES, attendanceRate, parseAttendanceRecords, summarizeParticipation,
   validateActivityInput,
 } from '../services/attendance.js';
-import { DUES, FINE_KINDS, FINE_RATES, MAX_FINE_PESOS, fineKindOf, loadFineRates, repriceMeetingFines, syncMeetingDues } from '../services/dues.js';
+import { DUES, FINE_KINDS, FINE_RATES, MAX_FINE_PESOS, fineKindOf, loadFineRates, removeMeetingDues, repriceMeetingFines, syncMeetingDues } from '../services/dues.js';
 import { checkInStatus, parseIdCardCode } from '../services/idCards.js';
 import { centsToString, parseMoneyInput } from '../utils/money.js';
 import { isEmailConfigured } from '../services/emailService.js';
@@ -40,7 +40,7 @@ export function activityNotice(activity, change, fines = DEFAULT_FINES) {
   const fineCents = meeting ? fines[fineKindOf(activity)] ?? 0 : 0;
   const assembly = meeting && fineKindOf(activity) === 'assembly_absence_fine';
   const fine = fineCents > 0 ? `; missing ${assembly ? 'the General Assembly' : 'it'} without a valid reason has a ${pesosText(fineCents)} fine` : '';
-  const bring = meeting ? `Bring ${duePesos('share_capital')} for share capital and ${duePesos('savings')} for savings${fine}.` : '';
+  const bring = meeting ? `Bring ${duePesos('savings')} for savings${fine}.` : '';
   const notice = {
     created: { title: `New ${noun}: ${activity.title}`, message: `${when} at ${activity.venue}. ${who}${bring ? ` ${bring}` : ''}`, severity: 'info' },
     changed: { title: `${meeting ? 'Meeting' : 'Activity'} changed: ${activity.title}`, message: `It is now on ${when} at ${activity.venue}.`, severity: 'warning' },
@@ -66,8 +66,9 @@ async function notifyActivityMembers(client, activity, change) {
 }
 
 // The same news by email, after the commit and the response, to the same
-// members, those without a login included. Never throws.
-function emailActivityMembers(activity, notice) {
+// members, those without a login included. Never throws. inviteeIds: the
+// selected members, for an activity deleted with its list.
+function emailActivityMembers(activity, notice, inviteeIds = null) {
   if (!notice || !isEmailConfigured()) return;
   const email = activityEmail({
     change: notice.change, noun: notice.noun, title: activity.title, when: notice.when, venue: activity.venue, organizer: activity.organizer || '',
@@ -75,9 +76,8 @@ function emailActivityMembers(activity, notice) {
   });
   void keepAlive((async () => {
     try {
-      const memberIds = notice.selected
-        ? (await query('SELECT member_id FROM activity_invitees WHERE activity_id = $1', [activity.id])).rows.map((row) => row.member_id)
-        : null;
+      const memberIds = !notice.selected ? null
+        : inviteeIds ?? (await query('SELECT member_id FROM activity_invitees WHERE activity_id = $1', [activity.id])).rows.map((row) => row.member_id);
       await emailMembersInBulk(memberIds, email);
     } catch (error) {
       console.error('Activity email error:', error instanceof Error ? error.message : error);
@@ -413,6 +413,58 @@ export async function cancelActivity(req, res) {
   return res.json({ success: true, message: 'Activity cancelled.', data: await loadActivity(id) });
 }
 
+// What stops a delete because of the dues: paid ones, or ones in an online
+// payment the office is still checking.
+function duesBlockMessage({ paid, pending }, whose, holder) {
+  const parts = [paid && `${paid} of ${whose} meeting dues ${paid === 1 ? 'was' : 'were'} already paid`,
+    pending && `${pending} ${paid ? '' : `of ${whose} meeting dues `}${pending === 1 ? 'is' : 'are'} in an online payment the office has not checked yet`].filter(Boolean).join(' and ');
+  return `${parts.charAt(0).toUpperCase()}${parts.slice(1)}, so it cannot be deleted: paid dues are in ${holder} share capital and savings.`;
+}
+
+// DELETE /api/attendance/activities/:id { reason? }: removes the activity with
+// its attendance records, its list of selected members and its meeting dues
+// not paid (waived ones included). Refused while any of its dues was paid or
+// is in an online payment being checked. With attendance saved a reason is
+// needed. The audit log keeps the activity's details and the counts. Members
+// who must attend an activity not held yet are told it was cancelled; members
+// whose dues were removed are told so.
+export async function deleteActivity(req, res) {
+  const id = parseId(req.params.id, 'activity ID');
+  const reason = cleanString(req.body?.reason, 500);
+  const { existing, notice, inviteeIds, records, dues } = await withTransaction(async (client) => {
+    const existing = await lockActivity(client, id);
+    const statuses = Object.fromEntries((await client.query(
+      'SELECT attendance_status AS status, COUNT(*)::int AS count FROM activity_attendance WHERE activity_id = $1 GROUP BY attendance_status',
+      [id]
+    )).rows.map((row) => [row.status, row.count]));
+    const recorded = Object.values(statuses).reduce((sum, count) => sum + count, 0);
+    if (recorded && reason.length < 3) throw badRequest('This activity has attendance saved. Give the reason it is deleted.');
+    const dues = await removeMeetingDues(client, existing);
+    if (dues.blocked) throw conflict(duesBlockMessage(dues.blocked, 'its', "the members'"));
+    const inviteeIds = (await client.query('SELECT member_id FROM activity_invitees WHERE activity_id = $1', [id])).rows.map((row) => Number(row.member_id));
+    // Not held yet and not cancelled: the members expecting it are told it is off.
+    const upcoming = existing.status !== 'cancelled' && !existing.attendance_finalized_at && existing.activity_date >= todayDateOnly();
+    const notice = upcoming ? await notifyActivityMembers(client, { ...existing, cancellation_reason: null }, 'cancelled') : null;
+    await client.query('DELETE FROM activity_attendance WHERE activity_id = $1', [id]);
+    await client.query('DELETE FROM activities WHERE id = $1', [id]);
+    await createAuditLog({
+      client, user: req.user, action: 'ACTIVITY_DELETED', module: MODULE, entityType: 'activity', entityId: String(id),
+      description: `Deleted the activity "${existing.title}" on ${formatDateOnly(existing.activity_date)}${recorded ? ` with ${recorded} attendance ${recorded === 1 ? 'record' : 'records'}` : ''}${dues.removed ? ` and ${dues.removed} meeting ${dues.removed === 1 ? 'due' : 'dues'}` : ''}`,
+      oldValues: { ...activityAuditValues(existing), invitees: inviteeIds.length },
+      details: { reason: reason || null, attendance_records: recorded, statuses, dues_removed: dues.removed, members_told_dues_removed: dues.members },
+      ...getRequestMeta(req),
+    });
+    return { existing, notice, inviteeIds, records: recorded, dues };
+  });
+  emailActivityMembers(existing, notice, inviteeIds);
+  const parts = [records && `${records} attendance ${records === 1 ? 'record' : 'records'}`, dues.removed && `${dues.removed} unpaid meeting ${dues.removed === 1 ? 'due' : 'dues'}`].filter(Boolean);
+  return res.json({
+    success: true,
+    message: `Activity deleted${parts.length ? ` with its ${parts.join(' and ')}` : ''}.${notice ? ' The members were told it is cancelled.' : ''}`,
+    data: { id, records, duesRemoved: dues.removed, membersNotified: Boolean(notice) },
+  });
+}
+
 // GET /api/attendance/activities/:id/members?search=&filter=all|unmarked|present|late|absent|excused&page=&limit=
 // The members who could attend (members on the activity date), and anyone
 // already recorded, each with their attendance record if there is one.
@@ -576,6 +628,50 @@ export async function saveAttendance(req, res) {
   });
 }
 
+// DELETE /api/attendance/records/:id { reason? }: removes one member's
+// attendance record, as if never marked, with the member's dues of that
+// meeting not paid. Refused while one of those dues was paid or is in an
+// online payment being checked. Once the attendance is final a reason is
+// needed, and the member stays off the list (finalizing is not repeated), so
+// the activity no longer counts them. The audit entry is filed under the
+// activity so its change history shows it.
+export async function deleteAttendanceRecord(req, res) {
+  const recordId = parseId(req.params.id, 'attendance record ID');
+  const reason = cleanString(req.body?.reason, 500);
+  const result = await withTransaction(async (client) => {
+    const found = (await client.query('SELECT activity_id FROM activity_attendance WHERE id = $1', [recordId])).rows[0];
+    if (!found) throw notFound('Attendance record not found. It may have been deleted already.');
+    const activity = await lockActivity(client, found.activity_id);
+    const record = (await client.query(
+      `SELECT r.id, r.member_id, r.attendance_status, TO_CHAR(r.check_in_time, 'HH24:MI') AS check_in_time, r.remarks, r.source,
+              m.member_number, ${MEMBER_NAME} AS name
+         FROM activity_attendance r JOIN members m ON m.id = r.member_id
+        WHERE r.id = $1 AND r.activity_id = $2 FOR UPDATE OF r`,
+      [recordId, activity.id]
+    )).rows[0];
+    if (!record) throw notFound('Attendance record not found. It may have been deleted already.');
+    const final = Boolean(activity.attendance_finalized_at);
+    if (final && reason.length < 3) throw badRequest('Attendance for this activity is final. Give the reason the record is deleted.');
+    const dues = await removeMeetingDues(client, activity, { memberId: Number(record.member_id), why: 'record' });
+    if (dues.blocked) throw conflict(duesBlockMessage(dues.blocked, `${record.name}'s`, 'their'));
+    await client.query('DELETE FROM activity_attendance WHERE id = $1', [recordId]);
+    await createAuditLog({
+      client, user: req.user, action: 'ATTENDANCE_DELETED', module: MODULE, entityType: 'activity', entityId: String(activity.id),
+      description: `Deleted the attendance record of ${record.name} (${record.member_number}) for "${activity.title}": ${record.attendance_status}${dues.removed ? `, with ${dues.removed} meeting ${dues.removed === 1 ? 'due' : 'dues'}` : ''}`,
+      oldValues: { attendance_status: record.attendance_status, check_in_time: record.check_in_time, remarks: record.remarks, source: record.source },
+      details: { record_id: recordId, activity_id: activity.id, member_id: Number(record.member_id), member_number: record.member_number, member_name: record.name, reason: reason || null, dues_removed: dues.removed },
+      ...getRequestMeta(req),
+    });
+    return { name: record.name, final, duesRemoved: dues.removed };
+  });
+  const duesNote = result.duesRemoved ? ` ${result.duesRemoved} unpaid meeting ${result.duesRemoved === 1 ? 'due was' : 'dues were'} removed.` : '';
+  return res.json({
+    success: true,
+    message: `Attendance record of ${result.name} deleted.${duesNote}${result.final ? ' The attendance is final, so they are no longer counted for this activity.' : ' They are unmarked again.'}`,
+    data: result,
+  });
+}
+
 // POST /api/attendance/activities/:id/scan { token }: a member checks in at the
 // door by showing their member ID; token is what the QR holds ("ACIFAC:<code>").
 // The member is recorded present at the time of the scan, or late after the
@@ -652,7 +748,7 @@ export async function finalizeAttendance(req, res) {
       oldValues: { status: activity.status }, newValues: { status: 'completed' },
       details: { activity_id: id, marked_absent: absent.rowCount }, ...getRequestMeta(req),
     });
-    // A meeting's dues (share capital, savings, absence fines) are added for everyone on the list.
+    // A meeting's dues (savings, absence fines) are added for everyone on the list.
     const dues = activity.category === 'meeting' ? await syncMeetingDues(client, id, userId, { first: true }) : null;
     return { markedAbsent: absent.rowCount, dues };
   });
@@ -666,7 +762,7 @@ export async function finalizeAttendance(req, res) {
 
 const HISTORY_LABELS = {
   ACTIVITY_CREATED: 'Activity created', ACTIVITY_UPDATED: 'Activity details changed', ACTIVITY_CANCELLED: 'Activity cancelled',
-  ACTIVITY_RESTORED: 'Activity restored', ATTENDANCE_RECORDED: 'Attendance recorded', ATTENDANCE_UPDATED: 'Attendance changed',
+  ACTIVITY_RESTORED: 'Activity restored', ATTENDANCE_RECORDED: 'Attendance recorded', ATTENDANCE_UPDATED: 'Attendance changed', ATTENDANCE_DELETED: 'Attendance record deleted',
   ATTENDANCE_CORRECTED: 'Attendance corrected', ATTENDANCE_FINALIZED: 'Attendance finalized', ATTENDANCE_SCANNED: 'Checked in with member ID',
 };
 

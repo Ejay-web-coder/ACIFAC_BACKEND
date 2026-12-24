@@ -19,7 +19,7 @@ const pesos = (cents) => `PHP ${Number(centsToString(cents)).toLocaleString('en-
 
 const dueSelect = `
   SELECT d.id, d.member_id AS "memberId", d.kind, d.amount, d.due_date AS "dueDate", d.activity_id AS "activityId",
-         a.title AS "activityTitle", d.description,
+         a.title AS "activityTitle", COALESCE(a.general_assembly, FALSE) AS "generalAssembly", d.description,
          CASE WHEN d.payment_id IS NOT NULL THEN 'paid' WHEN d.waived_at IS NOT NULL THEN 'waived' ELSE 'unpaid' END AS status,
          d.payment_id AS "paymentId", p.payment_date AS "paidOn", d.waived_at AS "waivedAt", d.waive_reason AS "waiveReason",
          ${displayName('wu')} AS "waivedBy", d.created_at AS "createdAt"
@@ -34,7 +34,14 @@ const paymentSelect = `
          (SELECT COUNT(*)::int FROM member_dues d WHERE d.payment_id = p.id) AS "duesCount"
   FROM member_dues_payments p LEFT JOIN users u ON u.id = p.recorded_by`;
 
-// Totals of a set of dues rows (alias d), per state and, unpaid, per kind.
+// The dues with the kind the Dues list filters on (filter_kind): an absence
+// fine of a General Assembly is assembly_absence_fine, any other due its kind.
+const DUES_WITH_KIND = `(SELECT d.*, CASE WHEN d.kind = 'absence_fine' AND a.general_assembly THEN 'assembly_absence_fine' ELSE d.kind END AS filter_kind
+  FROM member_dues d LEFT JOIN activities a ON a.id = d.activity_id)`;
+// What the office can filter the list by (share capital is no longer a due).
+export const FILTER_KINDS = ['savings', 'absence_fine', 'assembly_absence_fine', 'transfer_fee'];
+
+// Totals of a set of dues rows (alias d, from DUES_WITH_KIND), per state and, unpaid, per kind.
 const totalsColumns = `
   COALESCE(SUM(d.amount), 0) AS charged,
   COALESCE(SUM(d.amount) FILTER (WHERE d.payment_id IS NOT NULL), 0) AS paid,
@@ -42,12 +49,13 @@ const totalsColumns = `
   COALESCE(SUM(d.amount) FILTER (WHERE ${UNPAID}), 0) AS unpaid,
   COUNT(d.id) FILTER (WHERE ${UNPAID})::int AS "unpaidCount",
   MIN(d.due_date) FILTER (WHERE ${UNPAID}) AS "oldestUnpaid",
-  COALESCE(SUM(d.amount) FILTER (WHERE ${UNPAID} AND d.kind = 'share_capital'), 0) AS "unpaidShareCapital",
   COALESCE(SUM(d.amount) FILTER (WHERE ${UNPAID} AND d.kind = 'savings'), 0) AS "unpaidSavings",
   COALESCE(SUM(d.amount) FILTER (WHERE ${UNPAID} AND d.kind = 'absence_fine'), 0) AS "unpaidFines",
+  COALESCE(SUM(d.amount) FILTER (WHERE ${UNPAID} AND d.filter_kind = 'absence_fine'), 0) AS "unpaidMeetingFines",
+  COALESCE(SUM(d.amount) FILTER (WHERE ${UNPAID} AND d.filter_kind = 'assembly_absence_fine'), 0) AS "unpaidAssemblyFines",
   COALESCE(SUM(d.amount) FILTER (WHERE ${UNPAID} AND d.kind = 'transfer_fee'), 0) AS "unpaidFees"`;
 
-const MONEY_FIELDS = ['amount', 'charged', 'paid', 'waived', 'unpaid', 'unpaidShareCapital', 'unpaidSavings', 'unpaidFines', 'unpaidFees'];
+const MONEY_FIELDS = ['amount', 'charged', 'paid', 'waived', 'unpaid', 'unpaidSavings', 'unpaidFines', 'unpaidMeetingFines', 'unpaidAssemblyFines', 'unpaidFees'];
 const numbers = (row) => Object.fromEntries(Object.entries(row).map(([key, value]) => [key, MONEY_FIELDS.includes(key) && value !== null ? Number(value) : value]));
 
 // The dues as the pages show them, with the absence fines the office set
@@ -64,7 +72,7 @@ async function memberDues(memberId) {
   const [dues, payments, totals] = await Promise.all([
     query(`${dueSelect} WHERE d.member_id = $1 ORDER BY (d.payment_id IS NULL AND d.waived_at IS NULL) DESC, d.due_date DESC, d.id DESC LIMIT 500`, [memberId]),
     query(`${paymentSelect} WHERE p.member_id = $1 ORDER BY p.payment_date DESC, p.id DESC LIMIT 200`, [memberId]),
-    query(`SELECT ${totalsColumns} FROM member_dues d WHERE d.member_id = $1`, [memberId]),
+    query(`SELECT ${totalsColumns} FROM ${DUES_WITH_KIND} d WHERE d.member_id = $1`, [memberId]),
   ]);
   return { summary: numbers(totals.rows[0]), dues: dues.rows.map(numbers), payments: payments.rows.map(numbers), rates: await currentRates() };
 }
@@ -74,16 +82,32 @@ export async function getMyDues(req, res) {
   return res.json({ success: true, ...(await memberDues(Number(req.user.member_id))) });
 }
 
-// GET /api/dues?search=&filter=owing|settled|all&page=&limit=
+/** The kinds asked for in ?kinds=savings,absence_fine,...: none (every due) or a list of FILTER_KINDS. */
+export function readFilterKinds(value) {
+  const kinds = [...new Set(cleanString(value, 200).split(',').map((kind) => kind.trim()).filter(Boolean))];
+  if (kinds.some((kind) => !FILTER_KINDS.includes(kind))) throw badRequest(`Kinds must be among ${FILTER_KINDS.join(', ')}.`);
+  return kinds.length === FILTER_KINDS.length ? [] : kinds;
+}
+
+// GET /api/dues?search=&filter=owing|settled|all&kinds=savings,absence_fine,assembly_absence_fine,transfer_fee&page=&limit=
 // One row per member: charged, paid, waived and still owed. "owing" (the
 // default) lists members with unpaid dues, "settled" those with dues and
 // nothing left to pay, "all" every member (terminated ones only with dues).
+// kinds (any of them; none = every due) keeps only those dues: the figures,
+// the filters and the totals count them alone, and "all" lists only members
+// who have one.
 export async function listMemberDues(req, res) {
   const { page, limit, offset } = parsePagination(req.query, { defaultLimit: 25, maxLimit: 100 });
   const filter = cleanString(req.query.filter, 10) || 'owing';
   if (!['owing', 'settled', 'all'].includes(filter)) throw badRequest('Filter must be owing, settled or all.');
+  const kinds = readFilterKinds(req.query.kinds);
   const params = [];
   const where = [];
+  let kindJoin = '';
+  if (kinds.length) {
+    params.push(kinds);
+    kindJoin = ` AND d.filter_kind = ANY($${params.length}::text[])`;
+  }
   const search = cleanString(req.query.search, 100);
   if (search) {
     params.push(`%${search}%`);
@@ -92,19 +116,19 @@ export async function listMemberDues(req, res) {
   }
   const having = filter === 'owing' ? `HAVING COUNT(d.id) FILTER (WHERE ${UNPAID}) > 0`
     : filter === 'settled' ? `HAVING COUNT(d.id) > 0 AND COUNT(d.id) FILTER (WHERE ${UNPAID}) = 0`
-      : `HAVING m.status <> 'archived' OR COUNT(d.id) > 0`;
+      : kinds.length ? 'HAVING COUNT(d.id) > 0' : `HAVING m.status <> 'archived' OR COUNT(d.id) > 0`;
   const grouped = `
     SELECT m.id AS "memberId", m.member_number AS "memberNumber", ${MEMBER_NAME} AS name, m.status AS "memberStatus",
            ${totalsColumns}, MAX(p.payment_date) AS "lastPaymentDate"
     FROM members m
-    LEFT JOIN member_dues d ON d.member_id = m.id
+    LEFT JOIN ${DUES_WITH_KIND} d ON d.member_id = m.id${kindJoin}
     LEFT JOIN member_dues_payments p ON p.id = d.payment_id
     ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
     GROUP BY m.id ${having}`;
   const [rows, count, totals] = await Promise.all([
     query(`SELECT * FROM (${grouped}) g ORDER BY g.unpaid DESC, LOWER(g.name), g."memberId" LIMIT $${params.length + 1} OFFSET $${params.length + 2}`, [...params, limit, offset]),
     query(`SELECT COUNT(*)::int AS total FROM (${grouped}) g`, params),
-    query(`SELECT ${totalsColumns}, COUNT(DISTINCT d.member_id) FILTER (WHERE ${UNPAID})::int AS "membersOwing" FROM member_dues d`),
+    query(`SELECT ${totalsColumns}, COUNT(DISTINCT d.member_id) FILTER (WHERE ${UNPAID})::int AS "membersOwing" FROM ${DUES_WITH_KIND} d${kinds.length ? ' WHERE d.filter_kind = ANY($1::text[])' : ''}`, kinds.length ? [kinds] : []),
   ]);
   return res.json({ success: true, data: rows.rows.map(numbers), totals: numbers(totals.rows[0]), rates: await currentRates(), pagination: paginationMeta(page, limit, count.rows[0].total) });
 }

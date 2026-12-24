@@ -7,14 +7,16 @@ import { duesReminderEmail } from './emailTemplates.js';
 
 // Dues under the Membership Policy (amounts in centavos). Each due keeps the
 // amount it was charged, so a later change here never changes old dues.
-//   "Magbayad ng 250 every meeting para sa share capital subscription at 50
-//    pesos para sa savings."
+//   "Magbayad ng ... 50 pesos para sa savings."
 //   "Kung maglilipat ng pagiging kasapi, may 500 pesos transfer fee."
+// Share capital is no longer a meeting due (December 2026, migration 083
+// removed the unpaid ones): the kind stays for the dues paid before, which
+// are in the members' share capital.
 // The absence fine (missing a meeting without a valid reason) is set by the
 // office under Attendance > Fines (dues_rates): FINE_RATES are the amounts
 // it starts at and falls back to.
 export const DUES = {
-  share_capital: { label: 'Share capital', cents: 25000, meeting: true },
+  share_capital: { label: 'Share capital', cents: 25000, meeting: false },
   savings: { label: 'Savings', cents: 5000, meeting: true },
   absence_fine: { label: 'Absence fine', cents: 40000, meeting: true },
   transfer_fee: { label: 'Transfer fee', cents: 50000, meeting: false },
@@ -55,9 +57,9 @@ export const REMINDER_AFTER_DAYS = 7;
 
 const pesos = (cents) => `PHP ${Number(centsToString(cents)).toLocaleString('en-PH', { minimumFractionDigits: 2 })}`;
 
-/** The dues of one member at one meeting: share capital and savings always, the fine when absent without a valid reason. */
+/** The dues of one member at one meeting: savings always, the fine when absent without a valid reason. */
 export function meetingDueKinds(attendanceStatus) {
-  return attendanceStatus === 'absent' ? ['share_capital', 'savings', 'absence_fine'] : ['share_capital', 'savings'];
+  return attendanceStatus === 'absent' ? ['savings', 'absence_fine'] : ['savings'];
 }
 
 /** A due's state from its row: paid, waived or unpaid. */
@@ -76,7 +78,7 @@ export function meetingDuesMessage(title, date, added) {
 }
 
 // Adds the meeting's dues for every member on its final attendance list who
-// does not have them yet (share capital and savings; the fine for those
+// does not have them yet (savings; the fine for those
 // absent), and removes an unpaid fine from a member who is no longer absent
 // after a correction. A fine already paid or waived is left as it is and
 // reported. Safe to run again. Members are notified of what changed.
@@ -161,6 +163,42 @@ export async function syncMeetingDues(client, activityId, userId, { first = fals
     );
   }
   return { members: new Set(added.map((row) => Number(row.member_id))).size, added: added.length, removedFines: removed.length, keptFines: kept };
+}
+
+// A meeting, or one member's attendance record at it, is being deleted: its
+// dues (of that member only when memberId is given) go with it. A due that
+// was paid, or that is in an online payment the office is still checking,
+// stops it: nothing is removed and { blocked: { paid, pending } } is returned
+// for the caller to refuse, since a paid due is already in the member's share
+// capital or savings. Otherwise the dues not paid are removed, waived ones
+// included, and the members who still owed them are told.
+// Returns { blocked: null, removed, members }.
+export async function removeMeetingDues(client, activity, { memberId = null, why = 'deleted' } = {}) {
+  const params = memberId === null ? [activity.id] : [activity.id, memberId];
+  const scope = memberId === null ? '' : ' AND d.member_id = $2';
+  const counts = (await client.query(
+    `SELECT COUNT(*) FILTER (WHERE d.payment_id IS NOT NULL)::int AS paid,
+            COUNT(*) FILTER (WHERE d.payment_id IS NULL AND EXISTS (
+              SELECT 1 FROM payment_submissions s WHERE s.status = 'pending' AND d.id = ANY(s.due_ids)))::int AS pending
+       FROM member_dues d WHERE d.activity_id = $1${scope}`,
+    params
+  )).rows[0];
+  if (counts.paid || counts.pending) return { blocked: counts, removed: 0, members: 0 };
+  const removed = (await client.query(`DELETE FROM member_dues d WHERE d.activity_id = $1${scope} RETURNING d.member_id, d.waived_at`, params)).rows;
+  const owed = [...new Set(removed.filter((row) => !row.waived_at).map((row) => Number(row.member_id)))];
+  if (owed.length) {
+    await client.query(
+      `INSERT INTO notifications (user_id, type, title, message, severity, link, entity_type, entity_id, dedupe_key)
+       SELECT u.id, 'dues_charged', LEFT($2, 200), $3, 'info', '/member/dues', 'activity', $1::text, $4 || '-' || u.id
+       FROM unnest($5::int[]) AS x(member_id)
+       JOIN users u ON u.member_id = x.member_id AND u.account_status = 'ACTIVE'
+       ON CONFLICT (user_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING`,
+      [activity.id, `Meeting dues removed: ${activity.title}`,
+        `"${activity.title}" on ${formatDateOnly(activity.activity_date)} ${why === 'record' ? 'no longer lists you: your attendance record for it was deleted' : 'was deleted from the records'}, so its dues were taken off. You no longer owe them.`,
+        `dues-removed-${activity.id}-${Date.now()}`, owed]
+    );
+  }
+  return { blocked: null, removed: removed.length, members: owed.length };
 }
 
 // A meeting whose dues were added was ticked or unticked as a General

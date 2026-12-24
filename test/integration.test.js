@@ -4928,7 +4928,7 @@ test('harvester: booked a week ahead, members first; dry and wet season shares',
   await assert.rejects(pool.query(`INSERT INTO machinery_service_rates (machinery_id, service_type, unit, member_rate, non_member_rate, effective_from, season) VALUES ('HK-02', 'Harvesting', 'per_100_bags', 9, 10, $1, 'summer')`, [plus(90)]), /season_check/);
 });
 
-test('dues: share capital and savings per meeting, absence fines, transfer fee, payments, waivers, reminders; members are told about activities', { skip }, async () => {
+test('dues: savings per meeting (no share capital), absence fines, transfer fee, payments, waivers, reminders; members are told about activities', { skip }, async () => {
   const { hashPassword } = await import('../src/utils/password.js');
   const { todayDateOnly, formatDateOnly } = await import('../src/utils/dates.js');
   const { refreshDuesReminders } = await import('../src/services/dues.js');
@@ -4958,7 +4958,7 @@ test('dues: share capital and savings per meeting, absence fines, transfer fee, 
   const announced = await notes(piaLogin.userId, 'activity_created');
   assert.equal(announced.length, 1);
   assert.equal(announced[0].title, 'New meeting: Upcoming Assembly');
-  assert.match(announced[0].message, /8:00 AM to 10:00 AM at ACIFAC Hall\. You are one of the members who must attend\. Bring PHP 250 for share capital and PHP 50 for savings; missing it without a valid reason has a PHP 400 fine\.$/);
+  assert.match(announced[0].message, /8:00 AM to 10:00 AM at ACIFAC Hall\. You are one of the members who must attend\. Bring PHP 50 for savings; missing it without a valid reason has a PHP 400 fine\.$/);
   assert.equal(announced[0].link, '/member/attendance');
   assert.equal((await notes(state.memberUserId, 'activity_created')).filter((row) => row.title.includes('Upcoming Assembly')).length, 0, 'members not chosen are not told');
   const moved = await admin.put(`/api/attendance/activities/${upcoming.data.data.id}`, { ...meeting, title: 'Upcoming Assembly', activityDate: nextWeek, venue: 'Barangay Hall' });
@@ -4971,7 +4971,7 @@ test('dues: share capital and savings per meeting, absence fines, transfer fee, 
   assert.equal(past.status, 201);
   assert.equal((await notes(piaLogin.userId, 'activity_created')).length, 1);
 
-  // Finalizing the meeting adds PHP 250 share capital and PHP 50 savings for each member on the list,
+  // Finalizing the meeting adds PHP 50 savings for each member on the list (share capital is no longer a meeting due),
   // and the PHP 400 fine for those absent without a valid reason ("excused" is a valid reason).
   const id = past.data.data.id;
   const save = (records, reason) => admin.request('PUT', `/api/attendance/activities/${id}/attendance`, { body: { records, reason } });
@@ -4980,12 +4980,12 @@ test('dues: share capital and savings per meeting, absence fines, transfer fee, 
   assert.equal(finalized.status, 200, JSON.stringify(finalized.data));
   assert.equal(finalized.data.message, 'Attendance finalized. 1 unmarked member was recorded absent. Meeting dues were added for 3 members.');
   const duesOf = async (memberId) => (await pool.query('SELECT id, kind, amount::text, due_date::text, payment_id, waived_at FROM member_dues WHERE member_id = $1 ORDER BY kind, id', [memberId])).rows;
-  assert.deepEqual((await duesOf(pia)).map((due) => [due.kind, due.amount, due.due_date]), [['savings', '50.00', twoWeeksAgo], ['share_capital', '250.00', twoWeeksAgo]]);
-  assert.deepEqual((await duesOf(quin)).map((due) => [due.kind, due.amount]), [['absence_fine', '400.00'], ['savings', '50.00'], ['share_capital', '250.00']]);
-  assert.deepEqual((await duesOf(rex)).map((due) => due.kind), ['savings', 'share_capital']);
+  assert.deepEqual((await duesOf(pia)).map((due) => [due.kind, due.amount, due.due_date]), [['savings', '50.00', twoWeeksAgo]]);
+  assert.deepEqual((await duesOf(quin)).map((due) => [due.kind, due.amount]), [['absence_fine', '400.00'], ['savings', '50.00']]);
+  assert.deepEqual((await duesOf(rex)).map((due) => due.kind), ['savings']);
   const charged = await notes(piaLogin.userId, 'dues_charged');
   assert.deepEqual([charged[0].title, charged[0].link], ['Meeting dues: Dues Test Meeting', '/member/dues']);
-  assert.match(charged[0].message, /: PHP 250\.00 share capital and PHP 50\.00 savings\. Total PHP 300\.00\. Please pay at the ACIFAC office\.$/);
+  assert.match(charged[0].message, /: PHP 50\.00 savings\. Total PHP 50\.00\. Please pay at the ACIFAC office\.$/);
 
   // Corrections: Quin had a valid reason after all (fine removed), Rex had none (fine added).
   const corrected = await save([{ memberId: quin, status: 'excused', remarks: 'Letter received' }, { memberId: rex, status: 'absent' }], 'Excuse letters checked');
@@ -4998,13 +4998,18 @@ test('dues: share capital and savings per meeting, absence fines, transfer fee, 
   // The office's list: what each member owes, most first.
   const list = await admin.get('/api/dues?search=DUE-00');
   assert.equal(list.status, 200, JSON.stringify(list.data));
-  assert.deepEqual(list.data.data.map((row) => [row.memberNumber, row.unpaid, row.unpaidShareCapital, row.unpaidSavings, row.unpaidFines]), [
-    ['DUE-003', 700, 250, 50, 400], ['DUE-001', 300, 250, 50, 0], ['DUE-002', 300, 250, 50, 0],
+  assert.deepEqual(list.data.data.map((row) => [row.memberNumber, row.unpaid, row.unpaidSavings, row.unpaidMeetingFines, row.unpaidAssemblyFines]), [
+    ['DUE-003', 450, 50, 400, 0], ['DUE-001', 50, 50, 0, 0], ['DUE-002', 50, 50, 0, 0],
   ]);
-  assert.equal(list.data.rates.share_capital.amount, 250);
+  assert.ok(!('unpaidShareCapital' in list.data.data[0]));
+  assert.equal(list.data.rates.savings.amount, 50);
   assert.equal((await piaLogin.client.get('/api/dues')).status, 403, 'members see only their own dues');
   const own = await piaLogin.client.get('/api/dues/me');
-  assert.deepEqual([own.status, own.data.summary.unpaid, own.data.dues.length], [200, 300, 2]);
+  assert.deepEqual([own.status, own.data.summary.unpaid, own.data.dues.length], [200, 50, 1]);
+
+  // A share capital due added before meetings stopped charging it (kept when it is paid or in an online
+  // payment being checked) is still paid into share capital.
+  await pool.query(`INSERT INTO member_dues (member_id, kind, amount, due_date, activity_id, description) VALUES ($1, 'share_capital', 250, $2, $3, 'Share capital: Dues Test Meeting')`, [pia, twoWeeksAgo, id]);
 
   // Paying Pia's dues: the share capital part is a share contribution, the savings part a savings deposit.
   const piaDues = (await duesOf(pia)).map((due) => due.id);
@@ -5035,14 +5040,14 @@ test('dues: share capital and savings per meeting, absence fines, transfer fee, 
   assert.equal((await admin.patch(`/api/dues/${rexFine}/waive`, { reason: '' })).status, 400);
   const waived = await admin.patch(`/api/dues/${rexFine}/waive`, { reason: 'Board excused: flooded road' });
   assert.equal(waived.status, 200, JSON.stringify(waived.data));
-  assert.deepEqual([waived.data.summary.unpaid, waived.data.summary.waived], [300, 400]);
+  assert.deepEqual([waived.data.summary.unpaid, waived.data.summary.waived], [50, 400]);
   assert.equal((await admin.patch(`/api/dues/${rexFine}/waive`, { reason: 'again' })).status, 409);
   assert.equal((await admin.post('/api/dues/transfer-fee', { memberId: quin })).status, 400, 'who it is transferred to');
   const fee = await admin.post('/api/dues/transfer-fee', { memberId: quin, transferTo: 'Rosa Bayad (daughter)' });
   assert.equal(fee.status, 201, JSON.stringify(fee.data));
   assert.deepEqual(fee.data.dues.filter((due) => due.kind === 'transfer_fee').map((due) => [due.amount, due.status, due.description]), [[500, 'unpaid', 'Transfer fee: membership transferred to Rosa Bayad (daughter)']]);
   const quinDetail = await admin.get(`/api/dues/members/${quin}`);
-  assert.deepEqual([quinDetail.data.member.memberNumber, quinDetail.data.summary.unpaid, quinDetail.data.summary.unpaidFees], ['DUE-002', 800, 500]);
+  assert.deepEqual([quinDetail.data.member.memberNumber, quinDetail.data.summary.unpaid, quinDetail.data.summary.unpaidFees], ['DUE-002', 550, 500]);
   const settled = await admin.get('/api/dues?filter=settled&search=DUE-00');
   assert.deepEqual(settled.data.data.map((row) => row.memberNumber), ['DUE-001']);
 
@@ -5055,7 +5060,7 @@ test('dues: share capital and savings per meeting, absence fines, transfer fee, 
   assert.deepEqual([listed.duesChargedAt, listed.members, listed.absent], [null, 3, 3]);
   const charge = await admin.post(`/api/dues/meetings/${older}/charge`);
   assert.equal(charge.status, 201, JSON.stringify(charge.data));
-  assert.deepEqual([charge.data.data.members, charge.data.data.added], [3, 9]);
+  assert.deepEqual([charge.data.data.members, charge.data.data.added], [3, 6]);
   assert.equal((await admin.post(`/api/dues/meetings/${older}/charge`)).status, 409);
   assert.equal((await admin.post(`/api/dues/meetings/${upcoming.data.data.id}/charge`)).status, 400, 'a meeting that did not take place');
 
@@ -5064,9 +5069,43 @@ test('dues: share capital and savings per meeting, absence fines, transfer fee, 
   await refreshDuesReminders();
   const reminders = await notes(rexLogin.userId, 'dues_reminder');
   assert.equal(reminders.length, 1);
-  assert.match(reminders[0].message, /^You have 5 unpaid dues totalling PHP 1,000\.00, the oldest from .+\. Please pay at the ACIFAC office\.$/);
+  assert.match(reminders[0].message, /^You have 3 unpaid dues totalling PHP 500\.00, the oldest from .+\. Please pay at the ACIFAC office\.$/);
   await waitForMail((mail) => mail.to === 'rex.dues@example.com' && mail.subject === 'ACIFAC: unpaid dues');
   assert.equal((await notes(piaLogin.userId, 'dues_reminder')).length, 1, 'Pia owes the older meeting\'s dues');
+
+  // The list by kind of due (any of those chosen): its figures, filters and totals count those dues alone.
+  // The older meeting is a General Assembly, so its fines are General Assembly fines.
+  await pool.query('UPDATE activities SET general_assembly = TRUE WHERE id = $1', [older]);
+  const byKind = async (kinds, filter = 'owing') => (await admin.get(`/api/dues?search=DUE-00&filter=${filter}&kinds=${kinds}`)).data;
+  assert.deepEqual((await byKind('assembly_absence_fine')).data.map((row) => [row.memberNumber, row.unpaid, row.unpaidAssemblyFines, row.unpaidMeetingFines, row.unpaidSavings]), [
+    ['DUE-001', 400, 400, 0, 0], ['DUE-002', 400, 400, 0, 0], ['DUE-003', 400, 400, 0, 0],
+  ]);
+  assert.deepEqual((await byKind('absence_fine')).data, [], 'Rex\'s meeting fine was waived');
+  assert.deepEqual((await byKind('absence_fine', 'all')).data.map((row) => [row.memberNumber, row.unpaid, row.waived]), [['DUE-003', 0, 400]]);
+  const feesAndSavings = await byKind('transfer_fee,savings');
+  assert.deepEqual(feesAndSavings.data.map((row) => [row.memberNumber, row.unpaid, row.unpaidFees, row.unpaidSavings]), [
+    ['DUE-002', 600, 500, 100], ['DUE-003', 100, 0, 100], ['DUE-001', 50, 0, 50],
+  ]);
+  assert.equal(feesAndSavings.totals.unpaid, feesAndSavings.totals.unpaidFees + feesAndSavings.totals.unpaidSavings);
+  assert.equal((await byKind('savings,absence_fine,assembly_absence_fine,transfer_fee')).data.length, 3, 'every kind is the same as none');
+  assert.equal((await admin.get('/api/dues?kinds=share_capital')).status, 400);
+  const quinDues = await admin.get(`/api/dues/members/${quin}`);
+  assert.deepEqual([quinDues.data.summary.unpaidAssemblyFines, quinDues.data.summary.unpaidMeetingFines], [400, 0]);
+  assert.equal(quinDues.data.dues.find((due) => due.kind === 'absence_fine').generalAssembly, true);
+
+  // Migration 083: share capital dues not paid are removed (waived ones too); paid ones and ones in a
+  // pending online payment stay.
+  const legacy = async (memberId) => (await pool.query(`INSERT INTO member_dues (member_id, kind, amount, due_date, activity_id, description) VALUES ($1, 'share_capital', 250, $2, $3, 'Share capital: Older Meeting') RETURNING id`, [memberId, shift(-30), older])).rows[0].id;
+  const [quinLegacy, rexLegacy, piaLegacy] = [await legacy(quin), await legacy(rex), await legacy(pia)];
+  await pool.query(`UPDATE member_dues SET waived_at = NOW(), waive_reason = 'Board excused' WHERE id = $1`, [rexLegacy]);
+  await pool.query(`INSERT INTO payment_submissions (member_id, purpose, due_ids, amount, channel, reference_number, paid_on, proof_reference, proof_mime_type, proof_sha256) VALUES ($1, 'dues', $2, 250, 'GCash', 'MIG083TEST', $3, 'test/mig083.png', 'image/png', repeat('0', 64))`, [pia, [piaLegacy], today]);
+  const fs = await import('node:fs');
+  await pool.query(fs.readFileSync(new URL('../sql/083_drop_meeting_share_capital_dues.sql', import.meta.url), 'utf8'));
+  const left = (await pool.query(`SELECT id FROM member_dues WHERE kind = 'share_capital' AND member_id = ANY($1::int[]) ORDER BY id`, [[pia, quin, rex]])).rows.map((row) => row.id);
+  const paidShare = (await pool.query(`SELECT id FROM member_dues WHERE member_id = $1 AND kind = 'share_capital' AND payment_id IS NOT NULL`, [pia])).rows[0].id;
+  assert.deepEqual(left, [paidShare, piaLegacy]);
+  assert.ok(!left.includes(quinLegacy) && !left.includes(rexLegacy));
+  await pool.query(`DELETE FROM payment_submissions WHERE reference_number = 'MIG083TEST'`);
 
   // The database keeps dues consistent.
   await assert.rejects(pool.query(`INSERT INTO member_dues (member_id, kind, amount, due_date) VALUES ($1, 'share_capital', 250, $2)`, [pia, today]), /member_dues_meeting_kinds/);
@@ -5163,13 +5202,13 @@ test('absence fines: PHP 400 for a meeting and PHP 1,000 for a General Assembly,
   // Changing other details leaves the fines alone.
   assert.equal((await admin.put(`/api/attendance/activities/${assembly.id}`, { ...meeting, title: 'Fines General Assembly', activityDate: shift(-2), venue: 'Barangay Hall' })).data.message, 'Activity updated.');
 
-  // A fine of 0 is not charged; share capital and savings still are.
+  // A fine of 0 is not charged; savings still are.
   assert.equal((await admin.put('/api/attendance/fines', { absenceFine: 0, assemblyFine: 1000 })).status, 200);
   const free = await create({ ...meeting, title: 'Fines Free Meeting', activityDate: shift(-1) });
   assert.equal(free.absenceFine, 0);
   await finalize(free.id);
   assert.equal(await fineOf(free.id, ben), null);
-  assert.equal((await pool.query(`SELECT COUNT(*)::int AS count FROM member_dues WHERE activity_id = $1`, [free.id])).rows[0].count, 6);
+  assert.equal((await pool.query(`SELECT COUNT(*)::int AS count FROM member_dues WHERE activity_id = $1`, [free.id])).rows[0].count, 3);
   // Ticked as a General Assembly afterwards: the members recorded absent get its fine.
   const promoted = await admin.put(`/api/attendance/activities/${free.id}`, { ...meeting, title: 'Fines Free Meeting', activityDate: shift(-1), generalAssembly: true });
   assert.equal(promoted.data.message, 'Activity updated. 3 absence fines were added at PHP 1,000.');
@@ -5177,6 +5216,103 @@ test('absence fines: PHP 400 for a meeting and PHP 1,000 for a General Assembly,
   // Only meetings can be General Assemblies, in the database too.
   await assert.rejects(pool.query(`UPDATE activities SET general_assembly = TRUE WHERE id = $1`, [(await create({ ...meeting, title: 'Fines Outreach', category: 'community_development', activityDate: shift(-1) })).id]), /activities_assembly_is_meeting/);
   assert.equal((await admin.put('/api/attendance/fines', { absenceFine: 400, assemblyFine: 1000 })).status, 200);
+});
+
+test('attendance: an activity and one member\'s attendance record can be deleted; dues not paid go with them, paid ones stop it', { skip }, async () => {
+  const { hashPassword } = await import('../src/utils/password.js');
+  const { todayDateOnly, formatDateOnly } = await import('../src/utils/dates.js');
+  const shift = (days) => new Date(Date.parse(`${todayDateOnly()}T00:00:00Z`) + days * 86400000).toISOString().slice(0, 10);
+  const addMember = async (number, first) => (await pool.query(
+    `INSERT INTO members (member_number, first_name, last_name, email, phone, address, membership_date, share_capital, status)
+     VALUES ($1, $2, 'Tanggal', $3, '09170000000', 'Purok 6', '2020-01-01', 0, 'active') RETURNING id`,
+    [number, first, `${first.toLowerCase()}.del@example.com`]
+  )).rows[0].id;
+  const [sol, tess, uri] = [await addMember('DEL-001', 'Sol'), await addMember('DEL-002', 'Tess'), await addMember('DEL-003', 'Uri')];
+  const solUser = (await pool.query(`INSERT INTO users (member_id, username, email, password_hash, role, account_status) VALUES ($1, 'sol.del', NULL, $2, 'MEMBER', 'ACTIVE') RETURNING id`, [sol, await hashPassword('DelPass1!')])).rows[0].id;
+  const solClient = new Client('10.0.21.7');
+  assert.equal((await solClient.post('/api/auth/login', { usernameOrEmail: 'sol.del', password: 'DelPass1!' })).status, 200);
+  const notes = async (type) => (await pool.query('SELECT title, message FROM notifications WHERE user_id = $1 AND type = $2 ORDER BY id', [solUser, type])).rows;
+  const duesOf = async (activityId) => (await pool.query('SELECT id, member_id, kind, payment_id FROM member_dues WHERE activity_id = $1 ORDER BY member_id, kind', [activityId])).rows;
+  const meeting = { title: 'Delete Test Meeting', category: 'meeting', startTime: '08:00', endTime: '10:00', venue: 'ACIFAC Hall', attendeeScope: 'selected', memberIds: [sol, tess, uri] };
+  const del = (url, reason) => admin.request('DELETE', url, { body: reason === undefined ? {} : { reason } });
+
+  // A meeting not held yet: deleted without a reason, and the members who must attend are told it is off.
+  const upcoming = (await admin.post('/api/attendance/activities', { ...meeting, title: 'Wrong Date Meeting', activityDate: shift(7) })).data.data.id;
+  assert.equal((await solClient.request('DELETE', `/api/attendance/activities/${upcoming}`, { body: {} })).status, 403, 'members cannot delete');
+  const gone = await del(`/api/attendance/activities/${upcoming}`);
+  assert.deepEqual([gone.status, gone.data.message], [200, 'Activity deleted. The members were told it is cancelled.']);
+  assert.equal((await admin.get(`/api/attendance/activities/${upcoming}`)).status, 404);
+  assert.equal((await notes('activity_cancelled')).at(-1).message, `The meeting on ${formatDateOnly(shift(7))} was cancelled.`);
+  assert.equal((await del(`/api/attendance/activities/${upcoming}`)).status, 404, 'deleted already');
+  const audit = (await pool.query(`SELECT description, old_values FROM audit_logs WHERE action = 'ACTIVITY_DELETED' AND entity_id = $1`, [String(upcoming)])).rows[0];
+  assert.equal(audit.description, `Deleted the activity "Wrong Date Meeting" on ${formatDateOnly(shift(7))}`);
+  assert.equal(audit.old_values.title, 'Wrong Date Meeting');
+
+  // A held meeting with final attendance: Sol and Tess came, Uri was recorded absent with the fine.
+  const id = (await admin.post('/api/attendance/activities', { ...meeting, activityDate: shift(-14) })).data.data.id;
+  assert.equal((await admin.request('PUT', `/api/attendance/activities/${id}/attendance`, { body: { records: [{ memberId: sol, status: 'present' }, { memberId: tess, status: 'present' }] } })).status, 200);
+  assert.equal((await admin.post(`/api/attendance/activities/${id}/finalize`)).status, 200);
+  assert.equal((await duesOf(id)).length, 4, 'savings for each member, the fine for Uri');
+  const recordOf = async (memberId) => (await admin.get(`/api/attendance/records?member=DEL-00`)).data.data.find((row) => row.memberId === memberId && row.activityId === id);
+
+  // Uri's record: final, so a reason is needed; Uri's savings due and fine go with it.
+  const uriRecord = await recordOf(uri);
+  assert.equal((await del(`/api/attendance/records/${uriRecord.id}`)).status, 400);
+  const removed = await del(`/api/attendance/records/${uriRecord.id}`, 'Uri was not a member of this group');
+  assert.equal(removed.status, 200, JSON.stringify(removed.data));
+  assert.equal(removed.data.message, 'Attendance record of Uri Tanggal deleted. 2 unpaid meeting dues were removed. The attendance is final, so they are no longer counted for this activity.');
+  assert.deepEqual((await duesOf(id)).map((due) => due.member_id).filter((member) => member === uri), []);
+  assert.equal((await del(`/api/attendance/records/${uriRecord.id}`, 'again')).status, 404);
+  const details = (await admin.get(`/api/attendance/activities/${id}`)).data.data;
+  assert.deepEqual([details.recorded, details.absent, details.rate], [2, 0, 100]);
+  const history = (await admin.get(`/api/attendance/activities/${id}/history`)).data.data;
+  assert.deepEqual([history[0].label, history[0].reason, history[0].from], ['Attendance record deleted', 'Uri was not a member of this group', 'absent']);
+
+  // Sol paid: Sol's record and the whole meeting can no longer be deleted.
+  const solDues = (await duesOf(id)).filter((due) => due.member_id === sol).map((due) => due.id);
+  assert.equal((await admin.post('/api/dues/payments', { memberId: sol, dueIds: solDues, paymentDate: todayDateOnly(), paymentMethod: 'Cash' })).status, 201);
+  const blockedRecord = await del(`/api/attendance/records/${(await recordOf(sol)).id}`, 'Testing');
+  assert.deepEqual([blockedRecord.status, blockedRecord.data.message], [409, "1 of Sol Tanggal's meeting dues was already paid, so it cannot be deleted: paid dues are in their share capital and savings."]);
+  assert.equal((await del(`/api/attendance/activities/${id}`)).status, 400, 'attendance saved: a reason is needed');
+  const blocked = await del(`/api/attendance/activities/${id}`, 'Entered twice');
+  assert.deepEqual([blocked.status, blocked.data.message], [409, '1 of its meeting dues was already paid, so it cannot be deleted: paid dues are in the members\' share capital and savings.']);
+  assert.equal((await admin.get(`/api/attendance/activities/${id}`)).status, 200, 'nothing was removed');
+  assert.equal((await duesOf(id)).length, 2);
+
+  // Editing a record is the same correction as in the list: a reason once final.
+  const tessRecord = await recordOf(tess);
+  assert.equal((await admin.request('PUT', `/api/attendance/activities/${id}/attendance`, { body: { records: [{ memberId: tess, status: 'late', checkInTime: '08:20', remarks: '' }] } })).status, 400);
+  const edited = await admin.request('PUT', `/api/attendance/activities/${id}/attendance`, { body: { records: [{ memberId: tess, status: 'late', checkInTime: '08:20', remarks: 'Bus was late' }], reason: 'Logbook checked' } });
+  assert.equal(edited.status, 200, JSON.stringify(edited.data));
+  assert.deepEqual(Object.values((({ status, checkInTime, remarks }) => ({ status, checkInTime, remarks }))(await recordOf(tess))), ['late', '08:20', 'Bus was late']);
+  assert.equal((await recordOf(tess)).id, tessRecord.id);
+
+  // A meeting nobody paid for: deleted with its records and dues, waived ones too; members who owed are told.
+  const second = (await admin.post('/api/attendance/activities', { ...meeting, title: 'Duplicate Meeting', activityDate: shift(-13) })).data.data.id;
+  assert.equal((await admin.post(`/api/attendance/activities/${second}/finalize`)).status, 200);
+  const waiveId = (await duesOf(second)).find((due) => due.member_id === tess && due.kind === 'absence_fine').id;
+  assert.equal((await admin.patch(`/api/dues/${waiveId}/waive`, { reason: 'Board excused' })).status, 200);
+  // Dues in an online payment the office has not checked stop it too.
+  const pendingDue = (await duesOf(second)).find((due) => due.member_id === sol && due.kind === 'savings').id;
+  const submission = (await pool.query(
+    `INSERT INTO payment_submissions (member_id, purpose, due_ids, amount, channel, reference_number, paid_on, proof_reference, proof_mime_type, proof_sha256)
+     VALUES ($1, 'dues', $2, 50, 'GCash', 'DELTEST0001', $3, 'proof.png', 'image/png', $4) RETURNING id`,
+    [sol, [pendingDue], todayDateOnly(), 'a'.repeat(64)]
+  )).rows[0].id;
+  const waiting = await del(`/api/attendance/activities/${second}`, 'Entered twice');
+  assert.deepEqual([waiting.status, waiting.data.message], [409, '1 of its meeting dues is in an online payment the office has not checked yet, so it cannot be deleted: paid dues are in the members\' share capital and savings.']);
+  // Gone, as if rejected (the pay-online test counts every submission).
+  await pool.query('DELETE FROM payment_submissions WHERE id = $1', [submission]);
+  const deleted = await del(`/api/attendance/activities/${second}`, 'Entered twice');
+  assert.equal(deleted.status, 200, JSON.stringify(deleted.data));
+  assert.equal(deleted.data.message, 'Activity deleted with its 3 attendance records and 6 unpaid meeting dues.');
+  assert.deepEqual([(await duesOf(second)).length, (await pool.query('SELECT COUNT(*)::int AS n FROM activity_attendance WHERE activity_id = $1', [second])).rows[0].n], [0, 0]);
+  assert.equal((await pool.query('SELECT COUNT(*)::int AS n FROM activity_invitees WHERE activity_id = $1', [second])).rows[0].n, 0);
+  const told = (await notes('dues_charged')).at(-1);
+  assert.equal(told.title, 'Meeting dues removed: Duplicate Meeting');
+  assert.equal(told.message, `"Duplicate Meeting" on ${formatDateOnly(shift(-13))} was deleted from the records, so its dues were taken off. You no longer owe them.`);
+  const deletedAudit = (await pool.query(`SELECT details FROM audit_logs WHERE action = 'ACTIVITY_DELETED' AND entity_id = $1`, [String(second)])).rows[0].details;
+  assert.deepEqual([deletedAudit.reason, deletedAudit.attendance_records, deletedAudit.statuses, deletedAudit.dues_removed], ['Entered twice', 3, { absent: 3 }, 6]);
 });
 
 test('phone notifications: a browser subscribes, each notification is pushed once, browsers that are gone are dropped', { skip }, async () => {
@@ -5754,8 +5890,8 @@ test('member ID cards: a random code in the QR, printing, reissue, lookup by sca
   assert.equal(finalized.status, 200, JSON.stringify(finalized.data));
   assert.equal(finalized.data.data.markedAbsent, 1);
   const duesOf = async (memberId) => (await pool.query('SELECT kind, amount FROM member_dues WHERE activity_id = $1 AND member_id = $2 ORDER BY kind', [id, memberId])).rows.map((row) => `${row.kind} ${row.amount}`);
-  assert.deepEqual(await duesOf(kai.id), ['absence_fine 400.00', 'savings 50.00', 'share_capital 250.00']);
-  assert.deepEqual(await duesOf(ivy.id), ['savings 50.00', 'share_capital 250.00']);
+  assert.deepEqual(await duesOf(kai.id), ['absence_fine 400.00', 'savings 50.00']);
+  assert.deepEqual(await duesOf(ivy.id), ['savings 50.00']);
   const closed = await scan(code);
   assert.deepEqual([closed.status, closed.data.message], [409, 'Attendance for this activity is final, so check-in is closed. Correct a record in the attendance list instead.']);
 

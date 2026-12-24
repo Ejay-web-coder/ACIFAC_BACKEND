@@ -3,6 +3,8 @@ import { requireAdmin, requireAuth } from '../middleware/auth.js';
 import {
   cancelActivity,
   createActivity,
+  deleteActivity,
+  deleteAttendanceRecord,
   finalizeAttendance,
   getActivity,
   getActivityHistory,
@@ -29,6 +31,8 @@ router.get('/activities', listActivities);
 router.post('/activities', createActivity);
 router.get('/activities/:id', getActivity);
 router.put('/activities/:id', updateActivity);
+// Removes the activity with its attendance and unpaid meeting dues (refused once any due was paid).
+router.delete('/activities/:id', deleteActivity);
 router.patch('/activities/:id/cancel', cancelActivity);
 router.get('/activities/:id/members', listActivityMembers);
 router.put('/activities/:id/attendance', saveAttendance);
@@ -37,6 +41,8 @@ router.post('/activities/:id/scan', scanCheckIn);
 router.post('/activities/:id/finalize', finalizeAttendance);
 router.get('/activities/:id/history', getActivityHistory);
 router.get('/records', listAttendanceRecords);
+// One member's attendance record (edited through PUT /activities/:id/attendance).
+router.delete('/records/:id', deleteAttendanceRecord);
 router.get('/reports/participation', getParticipationReport);
 router.get('/members/:memberId', getMemberParticipation);
 // The absence fines (meeting and General Assembly) the office sets.

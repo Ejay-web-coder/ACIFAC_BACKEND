@@ -1,7 +1,7 @@
 import { TIME_ZONE } from '../../src/config/env.js';
 import { insertLoanPayment, insertLoanRequest, memberApplicationSelect, prepareApplication } from '../../src/controllers/loanController.js';
 import { shareCapitalRoomCents } from '../../src/controllers/memberController.js';
-import { DUES, DUES_PAYMENT_METHOD, meetingDuesMessage } from '../../src/services/dues.js';
+import { DUES, DUES_PAYMENT_METHOD, meetingDueKinds, meetingDuesMessage } from '../../src/services/dues.js';
 import { deductionsText, deductionValues, FIRST_LOAN_YEAR, recordLoanDeductions } from '../../src/services/loanDeductions.js';
 import { createInstallments, LOAN_POLICY, penaltyDue, recomputeLoanState } from '../../src/services/loanService.js';
 import { computeServiceFee, findRateForDate, rateForClient } from '../../src/services/machineryFees.js';
@@ -263,14 +263,14 @@ async function seedAttendance(ctx, hasDues) {
   return marks;
 }
 
-// The meetings' dues, as finalizing their attendance charges them (share capital
-// and savings; the fine only for an absence without a valid reason), and their
+// The meetings' dues, as finalizing their attendance charges them (savings;
+// the fine only for an absence without a valid reason), and their
 // payment at the office a few days later, as the Dues page records it.
 async function seedDues(ctx, marks) {
   const { client, member, admin, today } = ctx;
   const meetings = marks.filter((m) => m.activity.category === 'meeting' && m.activity.charged);
   if (!meetings.length) return;
-  const kindsOf = (mark) => (mark === 'absent' ? ['share_capital', 'savings', 'absence_fine'] : ['share_capital', 'savings']);
+  const kindsOf = meetingDueKinds;
   const rows = meetings.flatMap(({ activity, mark }) => kindsOf(mark).map((kind) => ({ activity, kind, cents: DUES[kind].cents })));
   const dueIds = (await client.query(
     `INSERT INTO member_dues (member_id, kind, amount, due_date, activity_id, description, created_by, created_at, updated_at)

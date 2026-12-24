@@ -37,7 +37,8 @@ describe('What members are told about an activity (activityNotice, activityEmail
   test('a new meeting says when and where, who must attend and what to bring', () => {
     const notice = activityNotice(activity(), 'created');
     expect(notice).toMatchObject({ change: 'created', noun: 'meeting', title: 'New meeting: General Assembly', selected: false });
-    expect(notice.message).toMatch(/^.+, 8:00 AM to 12:00 PM at ACIFAC Hall\. All members must attend\. Bring PHP .+ for share capital/);
+    expect(notice.message).toMatch(/^.+, 8:00 AM to 12:00 PM at ACIFAC Hall\. All members must attend\. Bring PHP .+ for savings/);
+    expect(notice.message).not.toContain('share capital');
     expect(activityNotice(activity({ category: 'education_training', attendee_scope: 'selected' }), 'created').note).toBe('You are one of the members who must attend.');
   });
 
@@ -51,7 +52,7 @@ describe('What members are told about an activity (activityNotice, activityEmail
 
   test('edge case: a fine set to 0 is not mentioned, and other activities have none', () => {
     const notice = activityNotice(activity(), 'created', { absence_fine: 0, assembly_absence_fine: 100000 });
-    expect(notice.message).toMatch(/Bring PHP 250 for share capital and PHP 50 for savings\.$/);
+    expect(notice.message).toMatch(/Bring PHP 50 for savings\.$/);
     expect(activityNotice(activity({ category: 'education_training' }), 'created').message).not.toContain('fine');
   });
 

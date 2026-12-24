@@ -121,10 +121,17 @@ test('dues: what a meeting charges, and what the member is told', () => {
   assert.deepEqual([FINE_RATES.absence_fine.cents, FINE_RATES.assembly_absence_fine.cents], [40000, 100000]);
   assert.equal(fineKindOf({ general_assembly: true }), 'assembly_absence_fine');
   assert.equal(fineKindOf({ general_assembly: false }), 'absence_fine');
-  assert.deepEqual(meetingDueKinds('present'), ['share_capital', 'savings']);
-  assert.deepEqual(meetingDueKinds('late'), ['share_capital', 'savings']);
-  assert.deepEqual(meetingDueKinds('excused'), ['share_capital', 'savings'], 'a valid reason: no fine');
-  assert.deepEqual(meetingDueKinds('absent'), ['share_capital', 'savings', 'absence_fine']);
+  // Share capital is no longer a meeting due.
+  assert.equal(DUES.share_capital.meeting, false);
+  assert.deepEqual(meetingDueKinds('present'), ['savings']);
+  assert.deepEqual(meetingDueKinds('late'), ['savings']);
+  assert.deepEqual(meetingDueKinds('excused'), ['savings'], 'a valid reason: no fine');
+  assert.deepEqual(meetingDueKinds('absent'), ['savings', 'absence_fine']);
+  assert.equal(meetingDuesMessage('General Assembly', '2026-11-21', [{ kind: 'savings', cents: 5000 }]),
+    'For "General Assembly" on November 21, 2026: PHP 50.00 savings. Total PHP 50.00. Please pay at the ACIFAC office.');
+  assert.equal(meetingDuesMessage('Monthly Meeting', '2026-11-21', [{ kind: 'savings', cents: 5000 }, { kind: 'absence_fine', cents: 40000 }]),
+    'For "Monthly Meeting" on November 21, 2026: PHP 50.00 savings, and a PHP 400.00 fine for missing it without a valid reason. Total PHP 450.00. Please pay at the ACIFAC office.');
+  // Messages of dues charged before, with share capital.
   assert.equal(meetingDuesMessage('General Assembly', '2026-11-21', [{ kind: 'share_capital', cents: 25000 }, { kind: 'savings', cents: 5000 }]),
     'For "General Assembly" on November 21, 2026: PHP 250.00 share capital and PHP 50.00 savings. Total PHP 300.00. Please pay at the ACIFAC office.');
   assert.equal(meetingDuesMessage('Monthly Meeting', '2026-11-21', [{ kind: 'share_capital', cents: 25000 }, { kind: 'savings', cents: 5000 }, { kind: 'absence_fine', cents: 25000 }]),
