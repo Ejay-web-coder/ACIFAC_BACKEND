@@ -1750,11 +1750,12 @@ test('kadiwa: a sale is the daily form of goods sold, reported per 15 days and p
   const noAmount = await admin.post(url, { ...day1, goods: [{ name: 'SITAW', unit: 'BALOT', price: '15' }] });
   assert.equal(noAmount.status, 400);
   assert.match(noAmount.data.message, /^SITAW: enter the total amount, or the quantity and the price/);
-  assert.match((await admin.post(url, { sellerName: 'Ana Seller', goods: [] })).data.message, /at least one good/);
-  // The expenses are required with the goods: each with what it was for and the amount (0 if none).
+  assert.match((await admin.post(url, { sellerName: 'Ana Seller', goods: [] })).data.message, /at least one product/);
+  // The expenses are optional (none sent = none): a sale without them gets past them to the next check.
   const { expenses: _none, ...withoutExpenses } = day1;
-  assert.match((await admin.post(url, withoutExpenses)).data.message, /^Enter the expenses of the sale/);
-  assert.match((await admin.post(url, { ...day1, expenses: [] })).data.message, /^Enter the expenses of the sale/);
+  assert.match((await admin.post(url, { ...withoutExpenses, saleDate: '2999-01-01' })).data.message, /cannot be in the future/);
+  assert.match((await admin.post(url, { ...day1, expenses: [], saleDate: '2999-01-01' })).data.message, /cannot be in the future/);
+  // A typed expense needs what it was for and the amount.
   assert.match((await admin.post(url, { ...day1, expenses: [{ description: ' ', amount: '10' }] })).data.message, /^Expense 1: enter what it was for/);
   assert.match((await admin.post(url, { ...day1, expenses: [{ description: 'Ice', amount: '' }] })).data.message, /^Ice: enter the amount/);
   assert.match((await admin.post(url, { ...day1, expenses: [{ description: 'Ice', amount: '-5' }] })).data.message, /^Ice: enter the amount/);
@@ -2231,7 +2232,7 @@ test('kadiwa branches: each branch has its own stock, sales and vendors; totals 
   assert.equal(await capitalOf(branchId), 0);
 
   // The puhunan runs the store: it leaves the dashboard's Capital, the card shows the running
-  // balance (puhunan + net sales from the day it was given), and Return capital puts it back.
+  // balance (puhunan - the stock on hand at cost + net sales from the day it was given), and Return capital puts it back.
   const dashboardCapital = async () => (await admin.get('/api/admin/dashboard')).data.stats.capital;
   const capitalBefore = await dashboardCapital();
   const kadiwaPart = (capital) => capital.parts.find((part) => part.key === 'kadiwaCapital').amount;
@@ -2244,8 +2245,13 @@ test('kadiwa branches: each branch has its own stock, sales and vendors; totals 
   assert.deepEqual([given.status, given.data.branch.capitalSince], [200, today], 'a new puhunan is given today');
   const netToday = (await admin.get(`/api/kadiwa/sales?from=${today}&to=${today}&branch=${branchId}`)).data.sales.reduce((sum, sale) => sum + Math.round(Number(sale.netSales) * 100), 0);
   const balanceOf = async (branch) => Number((await admin.get(`/api/kadiwa?branch=${branch}`)).data.summary.capitalBalance);
-  assert.equal(Math.round(await balanceOf(branchId) * 100), 10000000 + netToday, 'puhunan + net sales since');
-  assert.equal(Math.round(Number(given.data.branch.capitalBalance) * 100), 10000000 + netToday);
+  // The overall cost: the branch's stock on hand at cost price (selling price where no cost is set).
+  const stockCost = Math.round(Number((await pool.query(`SELECT COALESCE(SUM(ROUND(stock * COALESCE(cost_price, price), 2)), 0) AS cost FROM kadiwa_inventory WHERE branch_id = $1 AND deleted_at IS NULL`, [branchId])).rows[0].cost) * 100);
+  assert.ok(stockCost > 0, 'the branch has stock');
+  assert.equal(Math.round(Number(given.data.branch.inventoryCost) * 100), stockCost, 'the branch gives its overall cost');
+  assert.equal(Math.round(Number((await admin.get(`/api/kadiwa?branch=${branchId}`)).data.summary.inventoryValue) * 100), stockCost, 'the Overall Cost card');
+  assert.equal(Math.round(await balanceOf(branchId) * 100), 10000000 - stockCost + netToday, 'puhunan - overall cost + net sales since');
+  assert.equal(Math.round(Number(given.data.branch.capitalBalance) * 100), 10000000 - stockCost + netToday);
   const capitalGiven = await dashboardCapital();
   assert.equal(Math.round((kadiwaPart(capitalGiven) - kadiwaPart(capitalBefore)) * 100), -10000000);
   assert.equal(Math.round((capitalGiven.total - capitalBefore.total) * 100), -10000000, 'the dashboard capital goes down by it');

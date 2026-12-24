@@ -70,14 +70,20 @@ const withLines = (sale) => ({ ...sale, lines: presentSaleLines(sale) });
 // Each branch keeps its own stock and records its own sales; the Kadiwa page,
 // its reports and the sales history can show one branch or all of them.
 
-// The store's running balance: its puhunan + the net sales (sales - purchase cost -
-// expenses) of its sales dated from the day the puhunan was given; 0 without a puhunan.
-const capitalBalanceSql = (alias) => `CASE WHEN ${alias}.capital > 0 THEN ${alias}.capital + COALESCE((SELECT SUM(cs.net_sales) FROM kadiwa_sales cs
+// The branch's stock at cost price (selling price where no cost is set), as the notebook totals it:
+// what the store's products on hand cost.
+const inventoryCostSql = (alias) => `COALESCE((SELECT SUM(ROUND(ci.stock * COALESCE(ci.cost_price, ci.price), 2)) FROM kadiwa_inventory ci
+    WHERE ci.branch_id = ${alias}.id AND ci.deleted_at IS NULL), 0)`;
+
+// The store's running balance: its puhunan - the cost of the stock on hand (bought with
+// it) + the net sales (sales - purchase cost - expenses) of its sales dated from the day
+// the puhunan was given; 0 without a puhunan.
+const capitalBalanceSql = (alias) => `CASE WHEN ${alias}.capital > 0 THEN ${alias}.capital - ${inventoryCostSql(alias)} + COALESCE((SELECT SUM(cs.net_sales) FROM kadiwa_sales cs
     WHERE cs.branch_id = ${alias}.id AND cs.status = 'completed' AND cs.sale_date >= ${alias}.capital_since), 0) ELSE 0 END`;
 
 const branchSelect = `
   SELECT b.id, b.name, b.address, b.status, b.capital, TO_CHAR(b.capital_since, 'YYYY-MM-DD') AS "capitalSince",
-         ${capitalBalanceSql('b')} AS "capitalBalance", b.created_at AS "createdAt",
+         ${capitalBalanceSql('b')} AS "capitalBalance", ${inventoryCostSql('b')} AS "inventoryCost", b.created_at AS "createdAt",
          (SELECT COUNT(*)::int FROM kadiwa_inventory i WHERE i.branch_id = b.id AND i.deleted_at IS NULL) AS products,
          (SELECT COUNT(*)::int FROM users u WHERE u.kadiwa_branch_id = b.id AND u.role = 'VENDOR') AS vendors
   FROM kadiwa_branches b`;
@@ -278,8 +284,8 @@ export async function listKadiwaData(req, res) {
               -- Stock at cost price, as the notebook totals it; selling price where no cost is set.
               (SELECT COALESCE(SUM(ROUND(stock * COALESCE(cost_price, price), 2)), 0) FROM kadiwa_inventory WHERE deleted_at IS NULL AND ${inBranch()}) AS "inventoryValue",
               (SELECT COUNT(*)::int FROM kadiwa_inventory WHERE stock <= reorder_level AND deleted_at IS NULL AND ${inBranch()}) AS "lowStockItems",
-              -- The capital (puhunan) given to the store, and its running balance (puhunan + net sales
-              -- since it was given): the branch's, or every branch's added up.
+              -- The capital (puhunan) given to the store, and its running balance (puhunan - stock at
+              -- cost + net sales since it was given): the branch's, or every branch's added up.
               (SELECT COALESCE(SUM(capital), 0) FROM kadiwa_branches WHERE ($1::int IS NULL OR id = $1)) AS capital,
               (SELECT COALESCE(SUM(${capitalBalanceSql('cb')}), 0) FROM kadiwa_branches cb WHERE ($1::int IS NULL OR cb.id = $1)) AS "capitalBalance"
        FROM kadiwa_sales WHERE ${inBranch()}`,
@@ -590,7 +596,7 @@ function parseStoreItems(value) {
   });
 }
 
-// expensesOptional: a vendor's sale may have no expenses (none typed = none).
+// expensesOptional: the sale may have no expenses (none typed = none): the office's and the vendors' sales.
 function readSaleBody(body, { expensesOptional = false } = {}) {
   const goods = parseGoodsLines(body.goods);
   const expenseLines = parseExpenseLines(body.expenses);
@@ -605,7 +611,8 @@ function readSaleBody(body, { expensesOptional = false } = {}) {
 export async function createKadiwaSale(req, res) {
   const body = req.body || {};
   const sellerName = recorderName(req.user).slice(0, 200);
-  const { saleDate, goods, expenseLines, expensesCents } = readSaleBody(body);
+  // Expenses are optional: none typed means none.
+  const { saleDate, goods, expenseLines, expensesCents } = readSaleBody(body, { expensesOptional: true });
   const manual = {};
   for (const [field, category] of [['groceriesPrice', 'Groceries'], ['vegetablesPrice', 'Vegetables'], ['meatPrice', 'Meat']]) {
     const cents = parseMoneyInput(body[field] ?? 0, { allowZero: true });
@@ -613,7 +620,7 @@ export async function createKadiwaSale(req, res) {
     manual[category] = cents;
   }
   const items = parseStoreItems(body.items);
-  if (!goods.length && !items.length && Object.values(manual).every((cents) => cents === 0)) throw badRequest('Enter the amount of at least one good sold.');
+  if (!goods.length && !items.length && Object.values(manual).every((cents) => cents === 0)) throw badRequest('Enter the quantity of at least one product sold.');
   const memberPurchases = parseMemberPurchases(body.memberPurchases);
 
   const saleId = await withTransaction(async (client) => {
