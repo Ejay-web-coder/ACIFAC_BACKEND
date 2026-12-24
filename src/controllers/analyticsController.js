@@ -500,6 +500,8 @@ export async function getDashboard(req, res) {
         -- Loan cash: payments collected less the amounts released. A restructuring's deduction is a
         -- payment on the old loan, so only what the member received leaves the cooperative.
         (SELECT COALESCE(SUM(amount), 0) FROM loan_payments) - (SELECT COALESCE(SUM(amount), 0) FROM loans) AS "loanCash",
+        -- The capital (puhunan) given to the Kadiwa store branches and not returned yet.
+        (SELECT COALESCE(SUM(capital), 0) FROM kadiwa_branches) AS "kadiwaCapital",
         (SELECT COUNT(DISTINCT i.loan_id)::int FROM loan_installments i JOIN loans l ON l.id = i.loan_id
           WHERE l.status <> 'paid' AND i.amount_paid < i.amount_due AND i.superseded_by IS NULL AND i.due_date BETWEEN ${SQL_TODAY} AND ${SQL_TODAY} + 7) AS "loansDueThisWeek",
         (SELECT COUNT(*)::int FROM loans WHERE status = 'overdue') AS "overdueLoans",
@@ -541,12 +543,14 @@ export async function getDashboard(req, res) {
       outstandingLoans: toNumber(row.outstandingLoans),
       shareCapital: toNumber(row.shareCapital),
       savings: toNumber(row.savings),
+      kadiwaCapital: toNumber(row.kadiwaCapital),
       // The cooperative's capital: the cash it holds, all time. Money comes in
       // as share capital, savings deposits, loan payments and business income,
       // and goes out as savings withdrawals, loans released and expenses:
       //   Share Capital  contributions          Savings  deposits - withdrawals
       //   Loans          payments - released    Machinery  fees collected + bag sales + other income - expenses
       //   Kadiwa Store   net sales (sales - expenses - cost of goods)
+      //   Kadiwa puhunan the capital given to the store branches, out until returned
       //   Others         membership fees, absence fines and transfer fees collected, other income recorded
       // Every one of these is recorded in the audit log with its capital_change.
       capital: (() => {
@@ -556,6 +560,7 @@ export async function getDashboard(req, res) {
           { key: 'loans', label: 'Loans (collected - released)', amount: toCents(row.loanCash) },
           { key: 'machinery', label: 'Machinery', amount: income.parts.machinery },
           { key: 'kadiwa', label: 'Kadiwa Store', amount: income.parts.kadiwa },
+          { key: 'kadiwaCapital', label: 'Kadiwa Store puhunan (out)', amount: -toCents(row.kadiwaCapital) },
           { key: 'others', label: 'Others', amount: income.parts.others },
         ];
         return { total: centsToNumber(parts.reduce((sum, part) => sum + part.amount, 0)), parts: parts.map((part) => ({ ...part, amount: centsToNumber(part.amount) })) };

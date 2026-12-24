@@ -2164,6 +2164,41 @@ test('kadiwa branches: each branch has its own stock, sales and vendors; totals 
   assert.equal((await admin.patch(`/api/kadiwa/branches/${branchId}/capital`, { capital: '0' })).status, 200);
   assert.equal(await capitalOf(branchId), 0);
 
+  // The puhunan runs the store: it leaves the dashboard's Capital, the card shows the running
+  // balance (puhunan + net sales from the day it was given), and Return capital puts it back.
+  const dashboardCapital = async () => (await admin.get('/api/admin/dashboard')).data.stats.capital;
+  const capitalBefore = await dashboardCapital();
+  const kadiwaPart = (capital) => capital.parts.find((part) => part.key === 'kadiwaCapital').amount;
+  const yesterday = new Date(Date.parse(`${today}T00:00:00Z`) - 86400000).toISOString().slice(0, 10);
+  for (const bad of ['2026-02-30', 'soon', '2999-01-01']) {
+    assert.equal((await admin.patch(`/api/kadiwa/branches/${branchId}/capital`, { capital: '1000', givenOn: bad })).status, 400, `refused day: ${bad}`);
+  }
+  assert.equal((await admin.post(`/api/kadiwa/branches/${branchId}/capital/return`, {})).status, 409, 'nothing to return');
+  const given = await admin.patch(`/api/kadiwa/branches/${branchId}/capital`, { capital: '100000' });
+  assert.deepEqual([given.status, given.data.branch.capitalSince], [200, today], 'a new puhunan is given today');
+  const netToday = (await admin.get(`/api/kadiwa/sales?from=${today}&to=${today}&branch=${branchId}`)).data.sales.reduce((sum, sale) => sum + Math.round(Number(sale.netSales) * 100), 0);
+  const balanceOf = async (branch) => Number((await admin.get(`/api/kadiwa?branch=${branch}`)).data.summary.capitalBalance);
+  assert.equal(Math.round(await balanceOf(branchId) * 100), 10000000 + netToday, 'puhunan + net sales since');
+  assert.equal(Math.round(Number(given.data.branch.capitalBalance) * 100), 10000000 + netToday);
+  const capitalGiven = await dashboardCapital();
+  assert.equal(Math.round((kadiwaPart(capitalGiven) - kadiwaPart(capitalBefore)) * 100), -10000000);
+  assert.equal(Math.round((capitalGiven.total - capitalBefore.total) * 100), -10000000, 'the dashboard capital goes down by it');
+  // The day it was given can be corrected; changing the amount keeps it.
+  const earlier = await admin.patch(`/api/kadiwa/branches/${branchId}/capital`, { capital: '100000', givenOn: yesterday });
+  assert.equal(earlier.data.branch.capitalSince, yesterday, 'the day can be corrected');
+  assert.equal((await admin.patch(`/api/kadiwa/branches/${branchId}/capital`, { capital: '120000' })).data.branch.capitalSince, yesterday, 'a new amount keeps its day');
+  const updatedLog = (await pool.query(`SELECT new_values FROM audit_logs WHERE action = 'KADIWA_CAPITAL_UPDATED' AND entity_id = $1 ORDER BY id DESC LIMIT 1`, [String(branchId)])).rows[0];
+  assert.deepEqual([updatedLog.new_values.capital_change, updatedLog.new_values.given_on], ['-20000.00', yesterday]);
+  const income = (await admin.get('/api/admin/dashboard')).data.stats.netIncome;
+  const back = await admin.post(`/api/kadiwa/branches/${branchId}/capital/return`, {});
+  assert.deepEqual([back.status, back.data.returned, Number(back.data.branch.capital), back.data.branch.capitalSince, Number(back.data.branch.capitalBalance)], [200, '120000.00', 0, null, 0]);
+  const capitalBack = await dashboardCapital();
+  assert.equal(Math.round(capitalBack.total * 100), Math.round(capitalBefore.total * 100), 'the dashboard capital is back');
+  assert.equal((await admin.get('/api/admin/dashboard')).data.stats.netIncome, income, 'the net income does not change');
+  const returnLog = (await pool.query(`SELECT new_values FROM audit_logs WHERE action = 'KADIWA_CAPITAL_RETURNED' AND entity_id = $1 ORDER BY id DESC LIMIT 1`, [String(branchId)])).rows[0];
+  assert.deepEqual([returnLog.new_values.returned, returnLog.new_values.capital_change], ['120000.00', '+120000.00']);
+  assert.equal((await member.post(`/api/kadiwa/branches/${branchId}/capital/return`, {})).status, 403);
+
   // Leave the main store's stock as it was for later tests.
   await pool.query('DELETE FROM kadiwa_inventory WHERE id = $1', [atMain.data.item.id]);
 });

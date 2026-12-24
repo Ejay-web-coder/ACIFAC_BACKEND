@@ -64,8 +64,14 @@ const withLines = (sale) => ({ ...sale, lines: presentSaleLines(sale) });
 // Each branch keeps its own stock and records its own sales; the Kadiwa page,
 // its reports and the sales history can show one branch or all of them.
 
+// The store's running balance: its puhunan + the net sales (sales - purchase cost -
+// expenses) of its sales dated from the day the puhunan was given; 0 without a puhunan.
+const capitalBalanceSql = (alias) => `CASE WHEN ${alias}.capital > 0 THEN ${alias}.capital + COALESCE((SELECT SUM(cs.net_sales) FROM kadiwa_sales cs
+    WHERE cs.branch_id = ${alias}.id AND cs.status = 'completed' AND cs.sale_date >= ${alias}.capital_since), 0) ELSE 0 END`;
+
 const branchSelect = `
-  SELECT b.id, b.name, b.address, b.status, b.capital, b.created_at AS "createdAt",
+  SELECT b.id, b.name, b.address, b.status, b.capital, TO_CHAR(b.capital_since, 'YYYY-MM-DD') AS "capitalSince",
+         ${capitalBalanceSql('b')} AS "capitalBalance", b.created_at AS "createdAt",
          (SELECT COUNT(*)::int FROM kadiwa_inventory i WHERE i.branch_id = b.id AND i.deleted_at IS NULL) AS products,
          (SELECT COUNT(*)::int FROM users u WHERE u.kadiwa_branch_id = b.id AND u.role = 'VENDOR') AS vendors
   FROM kadiwa_branches b`;
@@ -144,28 +150,66 @@ export async function updateKadiwaBranch(req, res) {
   return res.json({ success: true, branch });
 }
 
-// PATCH /api/kadiwa/branches/:id/capital { capital }
-// The branch's capital (puhunan), as the office counts it: 0 to clear it.
+// PATCH /api/kadiwa/branches/:id/capital { capital, givenOn? }
+// The branch's capital (puhunan): cash the cooperative gives the store, so the
+// dashboard's Capital goes down by it. givenOn (YYYY-MM-DD, not after today) is
+// the day it was given: the running balance counts the sales from that day. A
+// new puhunan is given today unless givenOn says otherwise; changing the amount
+// keeps its day; 0 clears it (a mistake: Return capital is for money brought back).
 // Closed branches keep theirs and can still have it corrected.
 export async function updateKadiwaBranchCapital(req, res) {
   const id = readBranchFilter(req.params.id);
   if (!id) throw badRequest('Choose a valid branch.');
   const cents = parseMoneyInput(req.body?.capital, { allowZero: true });
   if (cents === null) throw badRequest('Enter the capital as an amount in pesos, e.g. 50000 or 50000.50.');
+  const givenOn = req.body?.givenOn === undefined || req.body?.givenOn === null || req.body?.givenOn === '' ? null : String(req.body.givenOn);
+  if (givenOn !== null && (!isValidDateOnly(givenOn) || givenOn > todayDateOnly())) throw badRequest('Choose the day the capital was given: a date as YYYY-MM-DD, not after today.');
   await withTransaction(async (client) => {
-    const before = (await client.query('SELECT name, capital FROM kadiwa_branches WHERE id = $1 FOR UPDATE', [id])).rows[0];
+    const before = (await client.query(`SELECT name, capital, TO_CHAR(capital_since, 'YYYY-MM-DD') AS since FROM kadiwa_branches WHERE id = $1 FOR UPDATE`, [id])).rows[0];
     if (!before) throw notFound('Branch not found.');
     const capital = centsToString(cents);
-    if (toCents(before.capital) === cents) return;
-    await client.query('UPDATE kadiwa_branches SET capital = $2, updated_at = NOW() WHERE id = $1', [id, capital]);
+    const beforeCents = toCents(before.capital);
+    const since = cents === 0 ? null : givenOn ?? before.since ?? todayDateOnly();
+    if (beforeCents === cents && before.since === since) return;
+    await client.query('UPDATE kadiwa_branches SET capital = $2, capital_since = $3::date, updated_at = NOW() WHERE id = $1', [id, capital, since]);
     await createAuditLog({
       client, user: req.user, action: 'KADIWA_CAPITAL_UPDATED', module: 'Kadiwa', entityType: 'kadiwa_branch', entityId: String(id),
-      description: `Set the capital of the Kadiwa store branch ${before.name} to PHP ${capital}`,
-      oldValues: { capital: centsToString(toCents(before.capital)) }, newValues: { capital }, ...getRequestMeta(req),
+      description: cents === 0 ? `Cleared the capital of the Kadiwa store branch ${before.name}` : `Set the capital of the Kadiwa store branch ${before.name} to PHP ${capital}, given ${formatDateOnly(since)}`,
+      oldValues: { capital: centsToString(beforeCents), given_on: before.since },
+      // The puhunan leaves the cooperative's capital (and a smaller one gives some back).
+      newValues: { capital, given_on: since, ...(cents !== beforeCents ? { capital_change: capitalChange(beforeCents - cents) } : {}) },
+      ...getRequestMeta(req),
     });
   });
   const branch = (await query(`${branchSelect} WHERE b.id = $1`, [id])).rows[0];
   return res.json({ success: true, branch });
+}
+
+// POST /api/kadiwa/branches/:id/capital/return
+// The store gives its whole puhunan back: it is set to 0, so the dashboard's
+// Capital goes back up by it. The store's profit is already in the net income
+// (each sale counts when it is saved), so the net income does not change.
+export async function returnKadiwaBranchCapital(req, res) {
+  const id = readBranchFilter(req.params.id);
+  if (!id) throw badRequest('Choose a valid branch.');
+  const returned = await withTransaction(async (client) => {
+    const before = (await client.query(`SELECT name, capital, TO_CHAR(capital_since, 'YYYY-MM-DD') AS since FROM kadiwa_branches WHERE id = $1 FOR UPDATE`, [id])).rows[0];
+    if (!before) throw notFound('Branch not found.');
+    const cents = toCents(before.capital);
+    if (cents === 0) throw conflict(`${before.name} has no capital to return.`);
+    const balance = (await client.query(`SELECT ${capitalBalanceSql('b')} AS balance FROM kadiwa_branches b WHERE b.id = $1`, [id])).rows[0].balance;
+    await client.query('UPDATE kadiwa_branches SET capital = 0, capital_since = NULL, updated_at = NOW() WHERE id = $1', [id]);
+    await createAuditLog({
+      client, user: req.user, action: 'KADIWA_CAPITAL_RETURNED', module: 'Kadiwa', entityType: 'kadiwa_branch', entityId: String(id),
+      description: `${before.name} returned its capital of PHP ${centsToString(cents)} to the cooperative`,
+      oldValues: { capital: centsToString(cents), given_on: before.since, balance: centsToString(toCents(balance)) },
+      newValues: { capital: '0.00', returned: centsToString(cents), capital_change: capitalChange(cents) },
+      ...getRequestMeta(req),
+    });
+    return cents;
+  });
+  const branch = (await query(`${branchSelect} WHERE b.id = $1`, [id])).rows[0];
+  return res.json({ success: true, branch, returned: centsToString(returned) });
 }
 
 // The period of a Kadiwa chart: from and to as YYYY-MM-DD, at most a year apart.
@@ -228,8 +272,10 @@ export async function listKadiwaData(req, res) {
               -- Stock at cost price, as the notebook totals it; selling price where no cost is set.
               (SELECT COALESCE(SUM(ROUND(stock * COALESCE(cost_price, price), 2)), 0) FROM kadiwa_inventory WHERE deleted_at IS NULL AND ${inBranch()}) AS "inventoryValue",
               (SELECT COUNT(*)::int FROM kadiwa_inventory WHERE stock <= reorder_level AND deleted_at IS NULL AND ${inBranch()}) AS "lowStockItems",
-              -- The capital (puhunan) the office typed in: the branch's, or every branch's added up.
-              (SELECT COALESCE(SUM(capital), 0) FROM kadiwa_branches WHERE ($1::int IS NULL OR id = $1)) AS capital
+              -- The capital (puhunan) given to the store, and its running balance (puhunan + net sales
+              -- since it was given): the branch's, or every branch's added up.
+              (SELECT COALESCE(SUM(capital), 0) FROM kadiwa_branches WHERE ($1::int IS NULL OR id = $1)) AS capital,
+              (SELECT COALESCE(SUM(${capitalBalanceSql('cb')}), 0) FROM kadiwa_branches cb WHERE ($1::int IS NULL OR cb.id = $1)) AS "capitalBalance"
        FROM kadiwa_sales WHERE ${inBranch()}`,
       [branchId]
     ),

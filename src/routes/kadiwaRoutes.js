@@ -10,6 +10,7 @@ import {
   listKadiwaData,
   listKadiwaSales,
   restockInventoryItem,
+  returnKadiwaBranchCapital,
   transferInventoryItem,
   reviewKadiwaSale,
   reviewKadiwaSales,
@@ -31,8 +32,9 @@ router.get('/', listKadiwaData);
 router.get('/branches', listKadiwaBranches);
 router.post('/branches', createKadiwaBranch);
 router.patch('/branches/:id', updateKadiwaBranch);
-// The branch's capital (puhunan), as the office types it in.
+// The branch's capital (puhunan): given to the store out of the cooperative's capital, and returned.
 router.patch('/branches/:id/capital', updateKadiwaBranchCapital);
+router.post('/branches/:id/capital/return', returnKadiwaBranchCapital);
 router.get('/sales', listKadiwaSales);
 // The Kadiwa chart and products of one branch or all.
 router.get('/analytics', getKadiwaAnalytics);
