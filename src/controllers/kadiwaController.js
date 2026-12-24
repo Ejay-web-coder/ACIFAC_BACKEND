@@ -6,11 +6,13 @@ import { centsToString, parseMoneyInput, toCents } from '../utils/money.js';
 import { notifyAdmins, notifyUser } from '../services/notificationService.js';
 import { goodsForForm, parseExpenseLines, parseGoodsLines, presentSaleLines, salesReport } from '../services/kadiwaGoods.js';
 import { formatDateOnly, isValidDateOnly, todayDateOnly } from '../utils/dates.js';
-import { PESOS_PER_BUSINESS_POINT } from '../services/patronage.js';
 import { kadiwaProductAnalytics, kadiwaSalesTrend } from '../services/kadiwaProducts.js';
 import { recorderName } from '../utils/people.js';
 
 const CATEGORIES = ['Groceries', 'Vegetables', 'Meat', 'Other'];
+// The store's two inventories, each with its own products (migration 088). Sales
+// and the sales report do not look at it.
+const INVENTORY_KINDS = { groceries: 'Groceries', goods: 'Goods' };
 const CATEGORY_COLUMN = { Groceries: 'groceries', Vegetables: 'vegetables', Meat: 'meat', Other: null };
 const QUANTITY_PATTERN = /^\d+(\.\d{1,2})?$/;
 // A product's content size, as on the inventory notebook: Century Tuna 150 g, Toyo 200 mL.
@@ -18,11 +20,15 @@ const SIZE_PATTERN = /^\d+(\.\d{1,3})?$/;
 const SIZE_UNITS = { ml: 'mL', l: 'L', mg: 'mg', g: 'g', kg: 'kg' };
 const MAX_SHEET_ROWS = 200;
 const INVENTORY_LOCK = 'acifac-kadiwa-inventory';
+// Kadiwa points: a member earns 1 point for every PHP 100 bought at the store,
+// written on the day's sale (Member purchases). They are the store's own and are
+// not part of the patronage refund (December 2026).
+export const PESOS_PER_KADIWA_POINT = 100;
 // The store there was before branches; scanned forms are recorded for it.
 export const MAIN_BRANCH_ID = 1;
 
 const inventorySelect = `
-  SELECT id, name, category, size_value AS "sizeValue", size_unit AS "sizeUnit", stock, unit, price, cost_price AS "costPrice",
+  SELECT id, name, kind, category, size_value AS "sizeValue", size_unit AS "sizeUnit", stock, unit, price, cost_price AS "costPrice",
          reorder_level AS "reorderLevel", updated_at AS "updatedAt", branch_id AS "branchId",
          (SELECT b.name FROM kadiwa_branches b WHERE b.id = kadiwa_inventory.branch_id) AS "branchName"
   FROM kadiwa_inventory`;
@@ -49,9 +55,9 @@ const salesSelect = `
                    FROM kadiwa_sale_items i WHERE i.sale_id = s.id), '[]'::json) AS items,
          COALESCE((SELECT json_agg(json_build_object('description', e.description, 'amount', e.amount) ORDER BY e.line_no)
                    FROM kadiwa_sale_expenses e WHERE e.sale_id = s.id), '[]'::json) AS expenses,
-         -- The members who bought that day, and their patronage points (1 per PHP 100).
+         -- The members who bought that day, and their Kadiwa points (1 per PHP 100).
          COALESCE((SELECT json_agg(json_build_object('memberId', p.member_id, 'memberNumber', p.member_number, 'name', p.member_name, 'amount', p.amount,
-                   'points', ROUND(p.amount / ${PESOS_PER_BUSINESS_POINT}, 2)) ORDER BY p.line_no)
+                   'points', ROUND(p.amount / ${PESOS_PER_KADIWA_POINT}, 2)) ORDER BY p.line_no)
                    FROM kadiwa_sale_members p WHERE p.sale_id = s.id), '[]'::json) AS "memberPurchases"
   FROM kadiwa_sales s LEFT JOIN users cb ON cb.id = s.created_by LEFT JOIN users rv ON rv.id = s.reviewed_by
   LEFT JOIN kadiwa_branches kb ON kb.id = s.branch_id`;
@@ -310,7 +316,7 @@ export async function listKadiwaSales(req, res) {
 // and keeps the groceries, vegetables and meat totals that net income and the
 // reports read. Shared by the sale form and by OCR-posted Kadiwa sales forms.
 // memberPurchases: [{ memberId, amountCents }], the members who bought that day
-// and for how much (their patronage business); together never more than the day's sales.
+// and for how much (their Kadiwa points); together never more than the day's sales.
 // pending: a vendor's sale, counted nowhere until an administrator confirms it.
 // branchId: the branch where it was sold; store items come from its stock only.
 // preparedOnPaper: the name written on a scanned paper form, kept in the audit
@@ -363,7 +369,7 @@ export async function insertKadiwaSale(client, req, { encoderName, preparedOnPap
   for (const purchase of memberPurchases) {
     const member = buyerById.get(purchase.memberId);
     if (!member) throw badRequest('A member in the member purchases no longer exists.');
-    if (member.status !== 'active') throw badRequest(`${member.name} (${member.member_number}) is not an active member, so the purchase earns no patronage points.`);
+    if (member.status !== 'active') throw badRequest(`${member.name} (${member.member_number}) is not an active member, so the purchase earns no points.`);
   }
   const purchasedCents = memberPurchases.reduce((sum, purchase) => sum + purchase.amountCents, 0);
   const grossCents = groceries + (totals.Vegetables || 0) + (totals.Meat || 0);
@@ -487,6 +493,66 @@ export async function searchKadiwaMembers(req, res) {
     [search]
   );
   return res.json({ success: true, members: result.rows });
+}
+
+// ----- Members who buy at the store, and their Kadiwa points ------------------------------------
+// From the member purchases written on completed sales (a vendor's sale counts
+// once confirmed): 1 point per PHP 100. Administrators only.
+
+// ?from&to (YYYY-MM-DD, both or neither: neither = every purchase so far).
+function readPointsPeriod(source) {
+  const from = String(source.from || '');
+  const to = String(source.to || '');
+  if (!from && !to) return { from: null, to: null };
+  if (!isValidDateOnly(from) || !isValidDateOnly(to) || from > to) throw badRequest('Choose a valid period: from and to as YYYY-MM-DD, from not after to.');
+  return { from, to };
+}
+const pointsWhere = `ks.status = 'completed' AND ($1::date IS NULL OR ks.sale_date BETWEEN $1::date AND $2::date) AND ($3::int IS NULL OR ks.branch_id = $3)`;
+const memberName = `TRIM(CONCAT_WS(' ', m.first_name, m.middle_name, m.last_name, m.suffix))`;
+
+// GET /api/kadiwa/member-points?from&to&branch=all|<id>
+// Every member who bought in the period: how many sales they bought on, how
+// much, their points and their last purchase; most points first.
+export async function listKadiwaMemberPoints(req, res) {
+  const { from, to } = readPointsPeriod(req.query);
+  const branchId = readBranchFilter(req.query.branch);
+  const members = (await query(
+    `SELECT m.id AS "memberId", m.member_number AS "memberNumber", COALESCE(NULLIF(${memberName}, ''), MAX(p.member_name)) AS name,
+            m.barangay, m.status, COUNT(DISTINCT p.sale_id)::int AS purchases, SUM(p.amount) AS amount,
+            ROUND(SUM(p.amount) / ${PESOS_PER_KADIWA_POINT}, 2) AS points, TO_CHAR(MAX(ks.sale_date), 'YYYY-MM-DD') AS "lastPurchase"
+       FROM kadiwa_sale_members p JOIN kadiwa_sales ks ON ks.id = p.sale_id JOIN members m ON m.id = p.member_id
+      WHERE ${pointsWhere}
+      GROUP BY m.id
+      ORDER BY SUM(p.amount) DESC, name`,
+    [from, to, branchId]
+  )).rows;
+  const amountCents = members.reduce((sum, row) => sum + toCents(row.amount), 0);
+  return res.json({
+    success: true, from, to, pesosPerPoint: PESOS_PER_KADIWA_POINT, members,
+    totals: { members: members.length, amount: centsToString(amountCents), points: (Math.round(amountCents / PESOS_PER_KADIWA_POINT) / 100).toFixed(2) },
+  });
+}
+
+// GET /api/kadiwa/member-points/:memberId?from&to&branch=all|<id>
+// One member's purchases in the period, newest first, each with its points.
+export async function getKadiwaMemberPoints(req, res) {
+  const memberId = Number(req.params.memberId);
+  if (!Number.isInteger(memberId) || memberId <= 0) throw badRequest('Choose a valid member.');
+  const { from, to } = readPointsPeriod(req.query);
+  const branchId = readBranchFilter(req.query.branch);
+  const member = (await query(`SELECT m.id AS "memberId", m.member_number AS "memberNumber", ${memberName} AS name, m.barangay, m.status FROM members m WHERE m.id = $1`, [memberId])).rows[0];
+  if (!member) throw notFound('Member not found.');
+  const purchases = (await query(
+    `SELECT p.sale_id AS "saleId", TO_CHAR(ks.sale_date, 'YYYY-MM-DD') AS "saleDate", kb.name AS "branchName", ks.encoder_name AS seller,
+            p.amount, ROUND(p.amount / ${PESOS_PER_KADIWA_POINT}, 2) AS points
+       FROM kadiwa_sale_members p JOIN kadiwa_sales ks ON ks.id = p.sale_id LEFT JOIN kadiwa_branches kb ON kb.id = ks.branch_id
+      WHERE p.member_id = $4 AND ${pointsWhere}
+      ORDER BY ks.sale_date DESC, ks.created_at DESC, p.id DESC
+      LIMIT 1000`,
+    [from, to, branchId, memberId]
+  )).rows;
+  const amountCents = purchases.reduce((sum, row) => sum + toCents(row.amount), 0);
+  return res.json({ success: true, from, to, member, purchases, totals: { purchases: purchases.length, amount: centsToString(amountCents), points: (Math.round(amountCents / PESOS_PER_KADIWA_POINT) / 100).toFixed(2) } });
 }
 
 // The date written on a sales form: today when blank, never in the future.
@@ -686,13 +752,23 @@ export async function reviewKadiwaSales(req, res) {
   return res.json({ success: true, sales: sales.rows.map(withLines) });
 }
 
+// The inventory a product is in (groceries or goods); `fallback` when not sent.
+function readInventoryKind(value, fallback, prefix = '') {
+  const text = String(value ?? '').trim().toLowerCase();
+  if (!text) return fallback;
+  if (!INVENTORY_KINDS[text]) throw badRequest(`${prefix}Choose the inventory: Groceries or Goods.`);
+  return text;
+}
+
 // Parses one product from the add sheet or the edit form: its name, size
 // (150 g, 1.5 L), the unit it is counted in, the quantity, selling price,
 // cost price and low-stock level. `prefix` names the sheet row in errors.
-function parseInventoryInput(body, { prefix = '' } = {}) {
+// `kind`: the inventory it goes to when the row does not say (groceries or goods).
+function parseInventoryInput(body, { prefix = '', kind: defaultKind = 'groceries' } = {}) {
   const fail = (message) => badRequest(`${prefix}${message}`);
   const name = cleanString(body.name, 200);
   if (!name) throw fail('Enter the product name.');
+  const kind = readInventoryKind(body.kind, defaultKind, prefix);
   const category = body.category || 'Groceries';
   if (!CATEGORIES.includes(category)) throw fail('Choose a valid category.');
   const sizeValue = String(body.sizeValue ?? '').trim() || null;
@@ -711,17 +787,19 @@ function parseInventoryInput(body, { prefix = '' } = {}) {
   if (costCents === null) throw fail('The cost price must be zero or more, with at most two decimals.');
   const reorderLevel = String(body.reorderLevel ?? 10).trim();
   if (!QUANTITY_PATTERN.test(reorderLevel)) throw fail('The low-stock level must be zero or more.');
-  return { name, category, sizeValue, sizeUnit, unit, stock, price: centsToString(priceCents), costPrice: costCents === null ? null : centsToString(costCents), reorderLevel };
+  return { name, kind, category, sizeValue, sizeUnit, unit, stock, price: centsToString(priceCents), costPrice: costCents === null ? null : centsToString(costCents), reorderLevel };
 }
 
 // The same product is the same name, size and counting unit (Toyo 200 mL by
 // the bottle); Toyo 1 L is another product.
 const sameProductKey = (item) => [item.name.toLowerCase(), item.sizeValue === null ? '' : Number(item.sizeValue), item.sizeUnit || '', item.unit.toLowerCase()].join('|');
 
-// The first of `items` already in the branch's inventory (other than `exceptId`), or null.
+// The first of `items` already in the branch's stock (other than `exceptId`), or
+// null. Both inventories (groceries and goods) are looked at, so a product is
+// kept in one of them only; `kind` says which.
 async function findExisting(client, items, exceptId = null, branchId = MAIN_BRANCH_ID) {
   const result = await client.query(
-    `SELECT i.ord::int AS ord, k.id
+    `SELECT i.ord::int AS ord, k.id, k.kind
        FROM unnest($1::text[], $2::numeric[], $3::text[], $4::text[]) WITH ORDINALITY AS i(name, size_value, size_unit, unit, ord)
        JOIN kadiwa_inventory k ON LOWER(k.name) = LOWER(i.name) AND k.size_value IS NOT DISTINCT FROM i.size_value
         AND k.size_unit IS NOT DISTINCT FROM i.size_unit AND LOWER(k.unit) = LOWER(i.unit)
@@ -729,15 +807,18 @@ async function findExisting(client, items, exceptId = null, branchId = MAIN_BRAN
       ORDER BY i.ord LIMIT 1`,
     [items.map((item) => item.name), items.map((item) => item.sizeValue), items.map((item) => item.sizeUnit), items.map((item) => item.unit), exceptId, branchId]
   );
-  return result.rows[0] ? { index: result.rows[0].ord - 1, id: result.rows[0].id } : null;
+  return result.rows[0] ? { index: result.rows[0].ord - 1, id: result.rows[0].id, kind: result.rows[0].kind } : null;
 }
+const kindLabel = (kind) => INVENTORY_KINDS[kind] || INVENTORY_KINDS.groceries;
 
 // Adds one product, or a whole sheet of them ({ items: [...] }) like a page of
 // the inventory notebook. Nothing is saved when any row is invalid.
+// kind: the inventory the sheet goes to, groceries (when not given) or goods.
 export async function createInventoryItem(req, res) {
   const body = req.body || {};
   const rows = Array.isArray(body.items) ? body.items : [body];
-  const created = await withTransaction((client) => insertInventoryItems(client, req, rows, { branchId: body.branchId }));
+  const kind = Array.isArray(body.items) ? readInventoryKind(body.kind, 'groceries') : 'groceries';
+  const created = await withTransaction((client) => insertInventoryItems(client, req, rows, { branchId: body.branchId, kind }));
   return res.status(201).json({ success: true, items: created, item: created[0] });
 }
 
@@ -745,11 +826,12 @@ export async function createInventoryItem(req, res) {
 // transaction, and returns the products added. Shared by Add Inventory and by
 // OCR-posted Add Inventory forms. `source` is added to the audit description;
 // `branchId` is the branch whose stock they join (the main store when not given).
-export async function insertInventoryItems(client, req, rows, { source = '', branchId } = {}) {
+// `kind` is the inventory of the rows that do not name one (groceries when not given).
+export async function insertInventoryItems(client, req, rows, { source = '', branchId, kind = 'groceries' } = {}) {
   if (!rows.length) throw badRequest('Add at least one product.');
   if (rows.length > MAX_SHEET_ROWS) throw badRequest(`Save at most ${MAX_SHEET_ROWS} products at a time.`);
   const rowLabel = (index) => (rows.length > 1 ? `Row ${index + 1}: ` : '');
-  const items = rows.map((row, index) => parseInventoryInput(row && typeof row === 'object' ? row : {}, { prefix: rowLabel(index) }));
+  const items = rows.map((row, index) => parseInventoryInput(row && typeof row === 'object' ? row : {}, { prefix: rowLabel(index), kind }));
   const seen = new Map();
   items.forEach((item, index) => {
     const key = sameProductKey(item);
@@ -763,21 +845,22 @@ export async function insertInventoryItems(client, req, rows, { source = '', bra
   const existing = await findExisting(client, items, null, branch.id);
   if (existing) {
     const item = items[existing.index];
-    throw conflict(`${rowLabel(existing.index)}${productLabel(item.name, item.sizeValue, item.sizeUnit)} (${item.unit}) is already in the ${branch.name} inventory as ${existing.id}. Use Restock or Edit instead.`);
+    throw conflict(`${rowLabel(existing.index)}${productLabel(item.name, item.sizeValue, item.sizeUnit)} (${item.unit}) is already in the ${branch.name} ${kindLabel(existing.kind)} inventory as ${existing.id}. Use Restock or Edit instead.`);
   }
   const column = (key) => items.map((item) => item[key]);
   const ids = (await client.query(
-    `INSERT INTO kadiwa_inventory (id, name, category, size_value, size_unit, unit, stock, price, cost_price, reorder_level, branch_id)
-     SELECT 'INV-' || LPAD(nextval('kadiwa_inventory_seq')::text, 4, '0'), r.name, r.category, r.size_value, r.size_unit, r.unit, r.stock, r.price, r.cost_price, r.reorder_level, $10
-       FROM unnest($1::text[], $2::text[], $3::numeric[], $4::text[], $5::text[], $6::numeric[], $7::numeric[], $8::numeric[], $9::numeric[])
-            WITH ORDINALITY AS r(name, category, size_value, size_unit, unit, stock, price, cost_price, reorder_level, ord)
+    `INSERT INTO kadiwa_inventory (id, name, category, size_value, size_unit, unit, stock, price, cost_price, reorder_level, branch_id, kind)
+     SELECT 'INV-' || LPAD(nextval('kadiwa_inventory_seq')::text, 4, '0'), r.name, r.category, r.size_value, r.size_unit, r.unit, r.stock, r.price, r.cost_price, r.reorder_level, $10, r.kind
+       FROM unnest($1::text[], $2::text[], $3::numeric[], $4::text[], $5::text[], $6::numeric[], $7::numeric[], $8::numeric[], $9::numeric[], $11::text[])
+            WITH ORDINALITY AS r(name, category, size_value, size_unit, unit, stock, price, cost_price, reorder_level, kind, ord)
       ORDER BY r.ord
      RETURNING id`,
-    [column('name'), column('category'), column('sizeValue'), column('sizeUnit'), column('unit'), column('stock'), column('price'), column('costPrice'), column('reorderLevel'), branch.id]
+    [column('name'), column('category'), column('sizeValue'), column('sizeUnit'), column('unit'), column('stock'), column('price'), column('costPrice'), column('reorderLevel'), branch.id, column('kind')]
   )).rows.map((row) => row.id);
+  const kinds = [...new Set(items.map((item) => kindLabel(item.kind)))].join(' and ');
   const description = `${items.length === 1
     ? `Added inventory item ${productLabel(items[0].name, items[0].sizeValue, items[0].sizeUnit)}`
-    : `Added ${items.length} inventory items`} to ${branch.name}${source ? ` ${source}` : ''}`;
+    : `Added ${items.length} inventory items`} to ${branch.name} (${kinds})${source ? ` ${source}` : ''}`;
   await createAuditLog({ client, user: req.user, action: 'INVENTORY_CREATED', module: 'Kadiwa', entityType: 'kadiwa_inventory', entityId: ids.length === 1 ? ids[0] : null, description, newValues: items.length === 1 ? { id: ids[0], ...items[0] } : { items: items.map((item, index) => ({ id: ids[index], ...item })) }, ...getRequestMeta(req) });
   return (await client.query(`${inventorySelect} WHERE id = ANY($1::varchar[]) ORDER BY ${inventoryOrder}`, [ids])).rows;
 }
@@ -785,10 +868,11 @@ export async function insertInventoryItems(client, req, rows, { source = '', bra
 // Edits a product. The quantity on hand changes here only to record a physical
 // count, and only while it is still what the form was opened with
 // (`expectedStock`), so a sale or restock saved in the meantime is never lost.
+// kind moves it to the other inventory (groceries or goods); left out, it stays.
 export async function updateInventoryItem(req, res) {
   const id = cleanString(req.params.id, 30);
   const body = req.body || {};
-  const input = parseInventoryInput(body);
+  const input = parseInventoryInput(body, { kind: null });
   const counted = body.stock === undefined || body.stock === null || String(body.stock).trim() === '' ? null : input.stock;
   const expected = String(body.expectedStock ?? '').trim();
   const item = await withTransaction(async (client) => {
@@ -796,7 +880,7 @@ export async function updateInventoryItem(req, res) {
     const before = (await client.query(`${inventorySelect} WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`, [id])).rows[0];
     if (!before) throw notFound('Inventory item not found.');
     const existing = await findExisting(client, [input], id, before.branchId);
-    if (existing) throw conflict(`${productLabel(input.name, input.sizeValue, input.sizeUnit)} (${input.unit}) is already in this branch's inventory as ${existing.id}.`);
+    if (existing) throw conflict(`${productLabel(input.name, input.sizeValue, input.sizeUnit)} (${input.unit}) is already in this branch's ${kindLabel(existing.kind)} inventory as ${existing.id}.`);
     const stockChanged = counted !== null && toCents(counted) !== toCents(before.stock);
     if (stockChanged && (!QUANTITY_PATTERN.test(expected) || toCents(expected) !== toCents(before.stock))) {
       throw conflict(`The quantity of ${productLabel(before.name, before.sizeValue, before.sizeUnit)} is now ${Number(before.stock)} ${before.unit}: a sale or restock was saved while you were editing. Open it again to enter the count.`);
@@ -804,9 +888,9 @@ export async function updateInventoryItem(req, res) {
     await client.query(
       `UPDATE kadiwa_inventory
           SET name = $2, category = $3, size_value = $4::numeric, size_unit = $5, unit = $6, price = $7::numeric,
-              cost_price = $8::numeric, reorder_level = $9::numeric, stock = COALESCE($10::numeric, stock), updated_at = NOW()
+              cost_price = $8::numeric, reorder_level = $9::numeric, stock = COALESCE($10::numeric, stock), kind = COALESCE($11, kind), updated_at = NOW()
         WHERE id = $1`,
-      [id, input.name, input.category, input.sizeValue, input.sizeUnit, input.unit, input.price, input.costPrice, input.reorderLevel, stockChanged ? counted : null]
+      [id, input.name, input.category, input.sizeValue, input.sizeUnit, input.unit, input.price, input.costPrice, input.reorderLevel, stockChanged ? counted : null, input.kind]
     );
     const after = (await client.query(`${inventorySelect} WHERE id = $1`, [id])).rows[0];
     const changed = Object.keys(after).filter((key) => key !== 'updatedAt' && String(after[key] ?? '') !== String(before[key] ?? ''));
@@ -871,8 +955,8 @@ export async function transferInventoryItem(req, res) {
       await client.query('UPDATE kadiwa_inventory SET stock = stock + $1::numeric, updated_at = NOW() WHERE id = $2', [quantity, targetId]);
     } else {
       targetId = (await client.query(
-        `INSERT INTO kadiwa_inventory (id, name, category, size_value, size_unit, unit, stock, price, cost_price, reorder_level, branch_id)
-         SELECT 'INV-' || LPAD(nextval('kadiwa_inventory_seq')::text, 4, '0'), name, category, size_value, size_unit, unit, $2::numeric, price, cost_price, reorder_level, $3
+        `INSERT INTO kadiwa_inventory (id, name, category, size_value, size_unit, unit, stock, price, cost_price, reorder_level, branch_id, kind)
+         SELECT 'INV-' || LPAD(nextval('kadiwa_inventory_seq')::text, 4, '0'), name, category, size_value, size_unit, unit, $2::numeric, price, cost_price, reorder_level, $3, kind
            FROM kadiwa_inventory WHERE id = $1
          RETURNING id`,
         [id, quantity, target.id]

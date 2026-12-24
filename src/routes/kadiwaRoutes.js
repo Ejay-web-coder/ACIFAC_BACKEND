@@ -6,6 +6,8 @@ import {
   createKadiwaSale,
   deleteInventoryItem,
   getKadiwaAnalytics,
+  getKadiwaMemberPoints,
+  listKadiwaMemberPoints,
   listKadiwaBranches,
   listKadiwaData,
   listKadiwaSales,
@@ -22,7 +24,7 @@ import {
 
 const router = express.Router();
 
-// Members for the New Sale's member purchases (patronage points), by member ID
+// Members for the New Sale's member purchases (Kadiwa points), by member ID
 // or name: the office's form and the Kadiwa vendor's.
 router.get('/members', requireAuth, requireAdminOrVendor, searchKadiwaMembers);
 
@@ -36,6 +38,9 @@ router.patch('/branches/:id', updateKadiwaBranch);
 router.patch('/branches/:id/capital', updateKadiwaBranchCapital);
 router.post('/branches/:id/capital/return', returnKadiwaBranchCapital);
 router.get('/sales', listKadiwaSales);
+// The members who bought at the store and their Kadiwa points (1 per PHP 100; not the patronage refund).
+router.get('/member-points', listKadiwaMemberPoints);
+router.get('/member-points/:memberId', getKadiwaMemberPoints);
 // The Kadiwa chart and products of one branch or all.
 router.get('/analytics', getKadiwaAnalytics);
 router.post('/sales', createKadiwaSale);

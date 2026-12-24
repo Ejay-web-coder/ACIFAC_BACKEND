@@ -1595,12 +1595,12 @@ test('kadiwa: inventory is added as a sheet of products with size, quantity, pri
   assert.deepEqual([Number(tunaRow.stock), Number(tunaRow.price), Number(tunaRow.costPrice), Number(tunaRow.reorderLevel)], [13, 38, 35, 5]);
   assert.equal(Number(saved['Century Tuna 180g'].costPrice), 36);
   const audit = await pool.query(`SELECT description FROM audit_logs WHERE action = 'INVENTORY_CREATED' ORDER BY id DESC LIMIT 1`);
-  assert.equal(audit.rows[0].description, 'Added 3 inventory items to Main Store');
+  assert.equal(audit.rows[0].description, 'Added 3 inventory items to Main Store (Groceries)');
 
   // The same product again is refused; another size of it was not.
   const again = await admin.post('/api/kadiwa/inventory', tuna);
   assert.equal(again.status, 409);
-  assert.match(again.data.message, /Century Tuna 150 g \(pc\) is already in the Main Store inventory/);
+  assert.match(again.data.message, /Century Tuna 150 g \(pc\) is already in the Main Store Groceries inventory/);
 
   // The stock is valued at cost, like the notebook total; at the selling price when no cost is set.
   const after = await admin.get('/api/kadiwa');
@@ -1631,6 +1631,50 @@ test('kadiwa: inventory is added as a sheet of products with size, quantity, pri
   const clash = await admin.patch(`/api/kadiwa/inventory/${saved['Century Tuna 180g'].id}`, { ...tuna, sizeValue: '150' });
   assert.equal(clash.status, 409);
   assert.equal((await admin.patch('/api/kadiwa/inventory/INV-9999', tuna)).status, 404);
+});
+
+test('kadiwa: groceries and goods are two inventories; sales and the report count them as before', { skip }, async () => {
+  const pork = { name: 'Zz Goods Pork', unit: 'kg', stock: '10', price: '400', costPrice: '320', reorderLevel: '2', category: 'Meat' };
+  const soap = { name: 'Zz Groceries Soap', unit: 'pc', stock: '6', price: '25', costPrice: '20', reorderLevel: '1' };
+
+  assert.equal((await admin.post('/api/kadiwa/inventory', { kind: 'snacks', items: [pork] })).status, 400, 'only groceries or goods');
+  const goods = await admin.post('/api/kadiwa/inventory', { kind: 'goods', items: [pork] });
+  assert.equal(goods.status, 201, JSON.stringify(goods.data));
+  assert.equal(goods.data.item.kind, 'goods');
+  const audit = await pool.query(`SELECT description FROM audit_logs WHERE action = 'INVENTORY_CREATED' ORDER BY id DESC LIMIT 1`);
+  assert.equal(audit.rows[0].description, 'Added inventory item Zz Goods Pork to Main Store (Goods)');
+  // Without a kind a product is a grocery, as every product added before.
+  const grocery = await admin.post('/api/kadiwa/inventory', { items: [soap] });
+  assert.equal(grocery.data.item.kind, 'groceries');
+  const listed = (await admin.get('/api/kadiwa')).data.inventory;
+  assert.equal(listed.find((item) => item.id === goods.data.item.id).kind, 'goods');
+  assert.ok(listed.every((item) => ['groceries', 'goods'].includes(item.kind)));
+
+  // A product is in one inventory only: adding it to the other names where it is.
+  const twice = await admin.post('/api/kadiwa/inventory', { kind: 'groceries', items: [pork] });
+  assert.equal(twice.status, 409);
+  assert.match(twice.data.message, /Zz Goods Pork \(kg\) is already in the Main Store Goods inventory/);
+
+  // Editing keeps the inventory unless another is chosen; then it moves.
+  const url = `/api/kadiwa/inventory/${grocery.data.item.id}`;
+  assert.equal((await admin.patch(url, { ...soap, price: '26' })).data.item.kind, 'groceries');
+  assert.equal((await admin.patch(url, { ...soap, kind: 'nope' })).status, 400);
+  const moved = await admin.patch(url, { ...soap, kind: 'goods' });
+  assert.equal(moved.status, 200, JSON.stringify(moved.data));
+  assert.equal(moved.data.item.kind, 'goods');
+  const movedAudit = await pool.query(`SELECT old_values, new_values FROM audit_logs WHERE action = 'INVENTORY_UPDATED' AND entity_id = $1 ORDER BY id DESC LIMIT 1`, [grocery.data.item.id]);
+  assert.deepEqual([movedAudit.rows[0].old_values.kind, movedAudit.rows[0].new_values.kind], ['groceries', 'goods']);
+
+  // A goods product sells like any store item: stock down, its category's total, GROCERIES on the form and report.
+  const sale = await admin.post('/api/kadiwa/sales', { items: [{ inventoryId: goods.data.item.id, quantity: '1.5' }] });
+  assert.equal(sale.status, 201, JSON.stringify(sale.data));
+  assert.deepEqual([Number(sale.data.sale.meat), Number(sale.data.sale.groceries), Number(sale.data.sale.costOfGoods)], [600, 0, 480]);
+  assert.deepEqual(sale.data.sale.lines.map((line) => [line.name, Number(line.amount)]), [['GROCERIES', 600]]);
+  const day = (await admin.get(`/api/kadiwa/sales?from=${sale.data.sale.saleDate}&to=${sale.data.sale.saleDate}`)).data;
+  assert.ok(day.sales.some((row) => row.id === sale.data.sale.id));
+  assert.ok(day.report.lines.some((line) => line.name === 'GROCERIES'));
+  const after = (await admin.get('/api/kadiwa')).data.inventory.find((item) => item.id === goods.data.item.id);
+  assert.equal(Number(after.stock), 8.5);
 });
 
 test('kadiwa: a product is deleted; one already sold stays for its past sales', { skip }, async () => {
@@ -1823,7 +1867,7 @@ test('kadiwa analytics: best sellers and items running out', { skip }, async () 
   assert.equal((await admin.post('/api/admin/analytics/kadiwa-products/advice', { from: daysAgo(9), to: today })).status, 404, 'no suggestions endpoint');
 });
 
-test('kadiwa: member purchases on a sale earn patronage points', { skip }, async () => {
+test('kadiwa: member purchases on a sale earn Kadiwa points, listed per member', { skip }, async () => {
   const { todayDateOnly } = await import('../src/utils/dates.js');
   const member = (await pool.query(`SELECT id, member_number, first_name, last_name FROM members WHERE id = $1`, [state.memberId])).rows[0];
   const second = (await pool.query(`SELECT id FROM members WHERE id = $1`, [state.secondMemberId])).rows[0];
@@ -1855,6 +1899,28 @@ test('kadiwa: member purchases on a sale earn patronage points', { skip }, async
   // Listed with the sales.
   const listed = (await admin.get('/api/kadiwa')).data.sales.find((row) => row.id === saved.data.sale.id);
   assert.equal(listed.memberPurchases.length, 2);
+
+  // The members who bought, with their points (1 per PHP 100), most first; administrators only.
+  const today = todayDateOnly();
+  assert.equal((await new Client().get('/api/kadiwa/member-points')).status, 401);
+  assert.equal((await admin.get(`/api/kadiwa/member-points?from=${today}`)).status, 400, 'from and to together');
+  const again = await admin.post(url, { ...sale, memberPurchases: [{ memberId: member.id, amount: '99.99' }] });
+  assert.equal(again.status, 201, JSON.stringify(again.data));
+  const points = (await admin.get(`/api/kadiwa/member-points?from=${today}&to=${today}`)).data;
+  const mine = points.members.find((row) => row.memberId === member.id);
+  assert.deepEqual([mine.purchases, Number(mine.amount), Number(mine.points), mine.lastPurchase, mine.memberNumber], [2, 749.99, 7.5, today, member.member_number]);
+  assert.equal(Number(points.members.find((row) => row.memberId === second.id).points), 1.26);
+  assert.ok(points.members.findIndex((row) => row.memberId === member.id) < points.members.findIndex((row) => row.memberId === second.id), 'most bought first');
+  assert.equal(points.pesosPerPoint, 100);
+  assert.equal(Number(points.totals.amount), points.members.reduce((sum, row) => Math.round((sum + Number(row.amount)) * 100) / 100, 0));
+  // Every purchase so far, without a period; none in a period without sales; another branch has none.
+  assert.ok((await admin.get('/api/kadiwa/member-points')).data.members.some((row) => row.memberId === member.id));
+  assert.deepEqual((await admin.get('/api/kadiwa/member-points?from=2001-01-01&to=2001-01-31')).data.members, []);
+  // One member's purchases, newest first.
+  const detail = (await admin.get(`/api/kadiwa/member-points/${member.id}?from=${today}&to=${today}`)).data;
+  assert.deepEqual(detail.purchases.map((row) => [row.saleId, Number(row.amount), Number(row.points)]), [[again.data.sale.id, 99.99, 1], [saved.data.sale.id, 650, 6.5]]);
+  assert.deepEqual([detail.member.memberNumber, Number(detail.totals.points)], [member.member_number, 7.5]);
+  assert.equal((await admin.get('/api/kadiwa/member-points/999999')).status, 404);
 });
 
 test('kadiwa vendors: an administrator makes the account; the vendor\'s sales count only once an administrator confirms them', { skip }, async () => {
@@ -2675,7 +2741,7 @@ test('ocr: the printed Kadiwa forms add products to the inventory and record a s
   const again = await scan(inventoryForm({ date: '2026-01-21', line1Product: 'OCR Corned Beef', line1Size: '150 g', line1Quantity: '5', line1Unit: 'can', line1SellingPrice: '45', line1CostPrice: '40', line1Total: '200' }));
   assert.equal(again.posted, null);
   assert.equal(again.verification.status, 'failed');
-  assert.match(check(again, 'rules').message, /already in the Main Store inventory/);
+  assert.match(check(again, 'rules').message, /already in the Main Store Groceries inventory/);
 
   // The daily sales form: goods, a store item by its printed code, and the expenses.
   const salesForm = (extractedData) => ({
@@ -3427,14 +3493,10 @@ test('dashboard and analytics use real data', { skip }, async () => {
   )).rows[0];
   assert.equal(p.business.loans, Number(interest.member));
   assert.ok(p.business.loans > 0, 'the member paid loan interest this year');
-  // Kadiwa Store purchases written on the day's sales count too (see the member purchases test).
-  const purchases = (await pool.query(
-    `SELECT COALESCE(SUM(p.amount), 0) AS member FROM kadiwa_sale_members p JOIN kadiwa_sales s ON s.id = p.sale_id
-     WHERE p.member_id = $1 AND s.status = 'completed' AND s.sale_date BETWEEN $2 AND $3`, [state.memberId, d.from, d.asOf]
-  )).rows[0];
-  assert.equal(p.business.kadiwa, Number(purchases.member));
-  assert.ok(p.business.kadiwa >= 650, 'the member bought at the Kadiwa Store this year');
-  assert.equal(cents(p.business.machinery + p.business.loans + p.business.kadiwa), cents(p.business.total));
+  // Kadiwa Store purchases are not business: the member bought there this year (the member purchases
+  // test), and they earn Kadiwa points instead.
+  assert.equal(p.business.kadiwa, undefined);
+  assert.equal(cents(p.business.machinery + p.business.loans), cents(p.business.total));
   assert.ok(Math.abs(p.businessPoints - p.business.total / 100) < 1e-9);
   assert.ok(p.totalBusiness >= Number(interest.total) && p.totalBusiness >= p.business.total);
   assert.equal(p.businessShare, p.business.total / p.totalBusiness);
