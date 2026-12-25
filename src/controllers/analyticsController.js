@@ -3,6 +3,7 @@ import { SQL_TODAY, TIME_ZONE } from '../config/env.js';
 import { isValidDateOnly, todayDateOnly } from '../utils/dates.js';
 import { badRequest, notFound, parseId } from '../utils/http.js';
 import { toCents } from '../utils/money.js';
+import { displayName } from '../utils/people.js';
 import { centsToNumber, netIncomeCents } from '../services/netIncome.js';
 import { computeDividend, DIVIDEND_POOL_PERCENT, PATRONAGE_POOL_PERCENT, STATUTORY_PERCENT } from '../services/dividends.js';
 
@@ -487,7 +488,8 @@ export async function getDashboard(req, res) {
   refreshRentalStatusesInBackground();
   // ?year=YYYY: the operation year picked under Settings > Annual Book (this year when left out).
   // The Net Income of Operation and the Overall Income count that year only, so they start at zero
-  // each January 1; the capital, share capital, savings and loans are balances and carry over.
+  // each January 1; the capital, share capital, savings and loans are balances and carry over,
+  // except the share capital inside the Capital card, which is that year's contributions only.
   const thisYear = Number(todayDateOnly().slice(0, 4));
   const year = req.query.year === undefined || req.query.year === '' ? thisYear : Number(req.query.year);
   if (!Number.isInteger(year) || year < 2000 || year > 2100) throw badRequest('Choose a year from 2000 to 2100.');
@@ -505,7 +507,8 @@ export async function getDashboard(req, res) {
         (SELECT COUNT(*)::int FROM members m WHERE m.status <> 'archived' AND EXISTS (SELECT 1 FROM users u WHERE u.member_id = m.id)) AS "registeredMembers",
         (SELECT COUNT(*)::int FROM members m WHERE m.status <> 'archived' AND NOT EXISTS (SELECT 1 FROM users u WHERE u.member_id = m.id)) AS "unregisteredMembers",
         (SELECT COALESCE(SUM(balance), 0) FROM loans WHERE status IN ('active', 'overdue')) AS "outstandingLoans",
-        -- The capital card: members' paid-up share capital (terminated members left out) and savings balances.
+        -- Members' paid-up share capital, all time (terminated members left out); the Capital card counts
+        -- only the operation year's part, "shareCapitalAdded" below.
         (SELECT COALESCE(SUM(total), 0) FROM (${MEMBER_SHARE_TOTALS}) shares) AS "shareCapital",
         -- The Share Capital card: what the members had paid up to December 31 of the year before the
         -- operation year, and what they added in it (same members as above, by contribution date).
@@ -519,6 +522,10 @@ export async function getDashboard(req, res) {
         (SELECT COALESCE(SUM(amount), 0) FROM loan_payments) - (SELECT COALESCE(SUM(amount), 0) FROM loans) AS "loanCash",
         -- The capital (puhunan) given to the Kadiwa store branches and not returned yet.
         (SELECT COALESCE(SUM(capital), 0) FROM kadiwa_branches) AS "kadiwaCapital",
+        -- PCIC income: one amount an administrator types in (Capital > PCIC Income), and who last set it.
+        (SELECT amount FROM pcic_income WHERE id) AS "pcicIncome",
+        (SELECT updated_at FROM pcic_income WHERE id) AS "pcicIncomeUpdatedAt",
+        (SELECT ${displayName('u')} FROM pcic_income p JOIN users u ON u.id = p.updated_by WHERE p.id) AS "pcicIncomeUpdatedBy",
         (SELECT COUNT(DISTINCT i.loan_id)::int FROM loan_installments i JOIN loans l ON l.id = i.loan_id
           WHERE l.status <> 'paid' AND i.amount_paid < i.amount_due AND i.superseded_by IS NULL AND i.due_date BETWEEN ${SQL_TODAY} AND ${SQL_TODAY} + 7) AS "loansDueThisWeek",
         (SELECT COUNT(*)::int FROM loans WHERE status = 'overdue') AS "overdueLoans",
@@ -569,25 +576,31 @@ export async function getDashboard(req, res) {
       shareCapitalByYear: { year, carried: toNumber(row.shareCapitalCarried), added: toNumber(row.shareCapitalAdded) },
       savings: toNumber(row.savings),
       kadiwaCapital: toNumber(row.kadiwaCapital),
+      pcicIncome: { amount: toNumber(row.pcicIncome), updatedAt: row.pcicIncomeUpdatedAt, updatedBy: row.pcicIncomeUpdatedBy },
       // The cooperative's capital: the cash it holds, all time. Money comes in
       // as share capital, savings deposits, loan payments and business income,
       // and goes out as savings withdrawals, loans released and expenses:
-      //   Share Capital  contributions          Savings  deposits - withdrawals
+      //   Share Capital  contributions in the operation year only (earlier years not counted)
+      //   Savings        deposits - withdrawals
       //   Loans          payments - released    Machinery  harvest bags sold (Bag Sales), expenses not taken off
       //   Kadiwa Store   net sales (sales - expenses - cost of goods)
       //   Trucking       the trucking record's net income (maintenance + coop share)
+      //   PCIC Income    the amount an administrator typed in (crop insurance received)
       //   Kadiwa puhunan the capital given to the store branches, out until returned
       //   Others         membership fees, absence fines and transfer fees collected, other income recorded
       // Every one of these is recorded in the audit log with its capital_change.
       capital: (() => {
         const parts = [
-          { key: 'shareCapital', label: 'Share Capital', amount: toCents(row.shareCapital) },
+          // Share capital: only what the members added in the operation year (user's choice, 2026-12-25), not the all-time total.
+          { key: 'shareCapital', label: `Share Capital ${year}`, amount: toCents(row.shareCapitalAdded) },
           { key: 'savings', label: 'Savings', amount: toCents(row.savings) },
           { key: 'loans', label: 'Loans (collected - released)', amount: toCents(row.loanCash) },
           // Machinery: the harvest bags sold (Bag Sales), all time; the expenses are not taken off.
           { key: 'machinery', label: 'Machinery', amount: allTimeIncome.bagSales },
           { key: 'kadiwa', label: 'Kadiwa Store', amount: allTimeIncome.parts.kadiwa },
           { key: 'trucking', label: 'Trucking', amount: allTimeIncome.parts.trucking },
+          // PCIC income: the amount an administrator typed in (PUT /api/pcic-income).
+          { key: 'pcic', label: 'PCIC Income', amount: toCents(row.pcicIncome) },
           { key: 'kadiwaCapital', label: 'Kadiwa Store puhunan (out)', amount: -toCents(row.kadiwaCapital) },
           { key: 'others', label: 'Others', amount: allTimeIncome.parts.others },
         ];

@@ -185,8 +185,12 @@ test('operation year: the dashboard counts the year picked; balances carry over'
   assert.equal(stats.netIncome, 2000);
   assert.equal(stats.overallIncome.year, YEAR);
   assert.equal(stats.overallIncome.net, 5000);
-  // The capital and the balances are the same whatever the year.
-  assert.equal(stats.capital.total, all.capital.total);
+  // The capital and the balances are the same whatever the year, but for the share capital in the
+  // Capital card, which is the operation year's contributions only.
+  const sharePart = (capital) => capital.parts.find((part) => part.key === 'shareCapital').amount;
+  assert.equal(sharePart(stats.capital), stats.shareCapitalByYear.added);
+  assert.equal(sharePart(all.capital), all.shareCapitalByYear.added);
+  assert.equal(Math.round((stats.capital.total - sharePart(stats.capital)) * 100), Math.round((all.capital.total - sharePart(all.capital)) * 100));
   assert.equal(stats.savings, all.savings);
   assert.equal(stats.shareCapital, all.shareCapital);
   // The Share Capital card: up to December 31 of the year before, plus the PHP 500 paid in the year.

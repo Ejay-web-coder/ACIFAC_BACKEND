@@ -3412,12 +3412,13 @@ test('dashboard and analytics use real data', { skip }, async () => {
   assert.ok(Math.abs(Math.round(incomeShares[0].amount * 100) - Math.round(netCents * 0.35)) <= 1);
   // The Capital card: where the cooperative's money is, by module, and their total.
   const capital = dashboard.data.stats.capital;
-  assert.deepEqual(capital.parts.map((part) => part.key), ['shareCapital', 'savings', 'loans', 'machinery', 'kadiwa', 'trucking', 'kadiwaCapital', 'others']);
+  assert.deepEqual(capital.parts.map((part) => part.key), ['shareCapital', 'savings', 'loans', 'machinery', 'kadiwa', 'trucking', 'pcic', 'kadiwaCapital', 'others']);
   const byKey = Object.fromEntries(capital.parts.map((part) => [part.key, part.amount]));
   const sql = (await pool.query(`SELECT
-      (SELECT COALESCE(SUM(sc.amount), 0) FROM share_contributions sc JOIN members m ON m.id = sc.member_id WHERE m.status <> 'archived') AS shares,
+      (SELECT COALESCE(SUM(sc.amount), 0) FROM share_contributions sc JOIN members m ON m.id = sc.member_id
+        WHERE m.status <> 'archived' AND EXTRACT(YEAR FROM sc.contribution_date) = $1) AS shares,
       (SELECT COALESCE(SUM(CASE WHEN transaction_type = 'withdrawal' THEN -amount ELSE amount END), 0) FROM savings_transactions) AS savings,
-      (SELECT COALESCE(SUM(amount), 0) FROM loan_payments) - (SELECT COALESCE(SUM(amount), 0) FROM loans) AS loans`)).rows[0];
+      (SELECT COALESCE(SUM(amount), 0) FROM loan_payments) - (SELECT COALESCE(SUM(amount), 0) FROM loans) AS loans`, [dashboard.data.stats.year])).rows[0];
   assert.deepEqual([byKey.shareCapital, byKey.savings, byKey.loans], [Number(sql.shares), Number(sql.savings), Number(sql.loans)]);
   assert.deepEqual([byKey.kadiwa, byKey.trucking], [parts.kadiwa, parts.trucking], 'the same cash as in the net income');
   const bagSales = (await pool.query('SELECT COALESCE(SUM(amount), 0) AS total FROM machinery_bag_sales')).rows[0].total;
@@ -3447,6 +3448,22 @@ test('dashboard and analytics use real data', { skip }, async () => {
   assert.equal(c((await admin.get('/api/admin/dashboard')).data.stats.netIncome), c(netIncome), 'deleting it takes it out again');
   assert.equal((await admin.delete(`/api/other-income/${donation.data.data.id}`)).status, 404);
   assert.equal((await pool.query(`SELECT old_values ->> 'source' AS source FROM audit_logs WHERE action = 'OTHER_INCOME_DELETED' AND entity_id = $1`, [String(donation.data.data.id)])).rows[0].source, 'Donation from the municipality', 'the audit log keeps it');
+
+  // PCIC income: one amount an administrator types in, a line of the Capital only.
+  const pcicBefore = (await admin.get('/api/admin/dashboard')).data.stats;
+  const pcicPart = (stats) => stats.capital.parts.find((part) => part.key === 'pcic').amount;
+  assert.equal((await member.put('/api/pcic-income', { amount: '100' })).status, 403, 'the office only');
+  assert.equal((await admin.put('/api/pcic-income', { amount: '-5' })).status, 400);
+  assert.equal((await admin.put('/api/pcic-income', { amount: '1.234' })).status, 400);
+  const pcicSet = await admin.put('/api/pcic-income', { amount: ((c(pcicPart(pcicBefore)) + 2500075) / 100).toFixed(2) });
+  assert.equal(pcicSet.status, 200, JSON.stringify(pcicSet.data));
+  const withPcic = (await admin.get('/api/admin/dashboard')).data.stats;
+  assert.deepEqual([c(pcicPart(withPcic) - pcicPart(pcicBefore)), c(withPcic.capital.total - pcicBefore.capital.total), c(withPcic.netIncome - pcicBefore.netIncome)], [2500075, 2500075, 0], 'in the Capital, not in the net income');
+  assert.equal(withPcic.pcicIncome.amount, pcicPart(withPcic));
+  assert.ok(withPcic.pcicIncome.updatedBy, 'who set it');
+  assert.equal((await pool.query(`SELECT new_values ->> 'capital_change' AS change FROM audit_logs WHERE action = 'PCIC_INCOME_SET' ORDER BY id DESC LIMIT 1`)).rows[0].change, '+25000.75');
+  assert.equal((await admin.put('/api/pcic-income', { amount: (c(pcicPart(pcicBefore)) / 100).toFixed(2) })).status, 200, 'changed back');
+  assert.equal(c(pcicPart((await admin.get('/api/admin/dashboard')).data.stats)), c(pcicPart(pcicBefore)));
 
   // The source choices the office keeps: the six first ones, added and removed by the office only.
   assert.equal((await member.get('/api/other-income/sources')).status, 403, 'the office only');

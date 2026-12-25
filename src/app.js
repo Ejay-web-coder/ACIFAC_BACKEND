@@ -21,6 +21,7 @@ import policyRoutes from './routes/policyRoutes.js';
 import { announcementRoutes, eventRoutes, legalDocumentRoutes, notificationRoutes } from './routes/communicationRoutes.js';
 import { duesRoutes, pushRoutes } from './routes/duesRoutes.js';
 import { otherIncomeRoutes } from './routes/otherIncomeRoutes.js';
+import { pcicIncomeRoutes } from './routes/pcicIncomeRoutes.js';
 import { paymentChannelRoutes, paymentSubmissionRoutes } from './routes/onlinePaymentRoutes.js';
 // Cash Ledger: a module of its own (src/cashLedger, ledger_* tables); removing this import and its app.use removes it.
 import { cashLedgerRoutes } from './cashLedger/routes.js';
@@ -122,6 +123,7 @@ export function createApp() {
   app.use('/api/dues', duesRoutes);
   app.use('/api/push', pushRoutes);
   app.use('/api/other-income', otherIncomeRoutes);
+  app.use('/api/pcic-income', pcicIncomeRoutes);
   app.use('/api/payment-submissions', paymentSubmissionRoutes);
   app.use('/api/payment-channels', paymentChannelRoutes);
   app.use('/api/cash-ledger', cashLedgerRoutes);
