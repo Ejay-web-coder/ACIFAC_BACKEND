@@ -335,6 +335,55 @@ export async function listKadiwaSales(req, res) {
 // preparedOnPaper: the name written on a scanned paper form, kept in the audit
 // log (the sale itself is recorded under the account that saved it).
 export async function insertKadiwaSale(client, req, { encoderName, preparedOnPaper = '', saleDate = null, manual, expensesCents, items, goods = [], expenseLines = [], memberPurchases = [], pending = false, branchId = MAIN_BRANCH_ID }) {
+  const priced = await priceSale(client, { manual, expensesCents, items, goods, memberPurchases, branchId });
+  const { totals, groceries, net, costCents, lines, buyerById } = priced;
+  const id = (await client.query(
+    `WITH day AS (SELECT COALESCE($8::date, ${SQL_TODAY}) AS sale_date)
+     INSERT INTO kadiwa_sales (id, sale_date, encoder_name, groceries, vegetables, meat, total_expenses, cost_of_goods, net_sales, created_by, status, branch_id)
+     SELECT 'S-' || TO_CHAR(day.sale_date, 'YYYY') || '-' || LPAD(nextval('kadiwa_sale_seq')::text, 5, '0'), day.sale_date,
+            $1, $2::numeric, $3::numeric, $4::numeric, $5::numeric, $9::numeric, $6::numeric, $7, $10, $11
+       FROM day
+     RETURNING id`,
+    [encoderName, centsToString(groceries), centsToString(totals.Vegetables || 0), centsToString(totals.Meat || 0), centsToString(expensesCents), centsToString(net), currentUserId(req), saleDate, centsToString(costCents), pending ? 'pending' : 'completed', branchId]
+  )).rows[0].id;
+  await writeSaleLines(client, id, { goods, expenseLines, memberPurchases, priced });
+  const lowStock = await takeSaleStock(client, priced);
+  await createAuditLog({
+    client,
+    user: req.user,
+    action: pending ? 'KADIWA_SALE_SUBMITTED' : 'KADIWA_SALE_CREATED',
+    module: 'Kadiwa',
+    entityType: 'kadiwa_sale',
+    entityId: id,
+    description: pending ? `Vendor ${encoderName} sent Kadiwa sale ${id} for review` : `Recorded Kadiwa sale ${id}${encoderName ? ` by ${encoderName}` : ''}${preparedOnPaper && preparedOnPaper !== encoderName ? ` (prepared by ${preparedOnPaper} on the paper form)` : ''}`,
+    newValues: {
+      seller: encoderName, ...(preparedOnPaper ? { prepared_on_paper: preparedOnPaper } : {}), branch_id: branchId, sale_date: saleDate, total_expenses: centsToString(expensesCents), cost_of_goods: centsToString(costCents), net_sales: centsToString(net),
+      // The capital changes only when the sale counts: now, or when an administrator confirms a vendor's sale.
+      ...(pending ? { status: 'pending' } : { capital_change: capitalChange(net) }),
+      goods: goods.map((good) => ({ name: good.name, amount: good.amount })),
+      expenses: expenseLines.map((line) => ({ description: line.description, amount: line.amount })),
+      items: lines.map((line) => ({ id: line.product.id, name: line.product.label, quantity: line.quantity, unit_price: line.unitPrice, unit_cost: line.product.cost_price, line_total: line.lineTotal, line_cost: line.lineCost })),
+      member_purchases: memberPurchases.map((purchase) => ({ member_number: buyerById.get(purchase.memberId).member_number, name: buyerById.get(purchase.memberId).name, amount: centsToString(purchase.amountCents) })),
+    },
+    ...getRequestMeta(req),
+  });
+  await notifyLowStock(client, id, branchId, lowStock);
+  return id;
+}
+
+async function notifyLowStock(client, id, branchId, lowStock) {
+  if (!lowStock.length) return;
+  const branchName = (await client.query('SELECT name FROM kadiwa_branches WHERE id = $1', [branchId])).rows[0]?.name;
+  await notifyAdmins(client, { type: 'low_stock', title: 'Kadiwa stock is low', message: `${branchName ? `${branchName}: ` : ''}${lowStock.join(', ')} ${lowStock.length === 1 ? 'is' : 'are'} at or below the reorder level.`, severity: 'warning', link: '/kadiwa', entityType: 'kadiwa_sale', entityId: id, dedupeKey: `low-stock-${id}` });
+}
+
+// Works out a sale before it is written: locks its products, checks the stock
+// and the members who bought, and adds up its totals, cost and net income.
+// recorded: when a saved sale is edited, what it had ({ items, members } by id):
+// its products keep the price and the cost they were sold at (goods take the
+// price typed), even one deleted from the inventory since, and its members stay
+// allowed even if no longer active.
+async function priceSale(client, { manual, expensesCents, items, goods, memberPurchases, branchId, recorded = { items: new Map(), members: new Set() } }) {
   const totals = { ...manual };
   for (const good of goods) totals[good.category] = (totals[good.category] || 0) + toCents(good.amount);
   const lines = [];
@@ -342,7 +391,7 @@ export async function insertKadiwaSale(client, req, { encoderName, preparedOnPap
   // oversell or deadlock.
   const ids = [...new Set(items.map((item) => item.inventoryId))].sort();
   const products = ids.length
-    ? (await client.query('SELECT id, name, size_value, size_unit, category, unit, stock, price, cost_price, kind FROM kadiwa_inventory WHERE id = ANY($1::varchar[]) AND deleted_at IS NULL AND branch_id = $2 ORDER BY id FOR UPDATE', [ids, branchId])).rows
+    ? (await client.query('SELECT id, name, size_value, size_unit, category, unit, stock, price, cost_price, kind FROM kadiwa_inventory WHERE id = ANY($1::varchar[]) AND (deleted_at IS NULL OR id = ANY($3::varchar[])) AND branch_id = $2 ORDER BY id FOR UPDATE', [ids, branchId, [...recorded.items.keys()]])).rows
     : [];
   for (const product of products) product.label = productLabel(product.name, product.size_value, product.size_unit);
   const byId = new Map(products.map((product) => [product.id, product]));
@@ -355,6 +404,8 @@ export async function insertKadiwaSale(client, req, { encoderName, preparedOnPap
   for (const [id, quantityCents] of requested) {
     const product = byId.get(id);
     if (quantityCents > toCents(product.stock)) throw conflict(`Not enough stock for ${product.label}: ${Number(product.stock)} ${product.unit} available.`);
+    // An edited sale keeps the cost its products had when sold.
+    product.cost_price = recorded.items.get(id)?.unitCost ?? product.cost_price;
     // The cost of goods and the net income need the product's cost price.
     if (product.cost_price === null) throw badRequest(`Set the cost price of ${product.label} before selling it: Edit it in Store Inventory.`);
   }
@@ -363,7 +414,8 @@ export async function insertKadiwaSale(client, req, { encoderName, preparedOnPap
     const product = byId.get(item.inventoryId);
     // Goods are sold at the price typed at the sale (their inventory price, if any, when none was typed);
     // groceries at their inventory selling price.
-    const unitPrice = product.kind === 'goods' ? item.price ?? (Number(product.price) > 0 ? product.price : null) : product.price;
+    const soldAt = recorded.items.get(product.id)?.unitPrice;
+    const unitPrice = soldAt !== undefined ? (product.kind === 'goods' && item.price ? item.price : soldAt) : product.kind === 'goods' ? item.price ?? (Number(product.price) > 0 ? product.price : null) : product.price;
     if (unitPrice === null) throw badRequest(`Enter the selling price of ${product.label}: goods are sold at the price typed at the sale.`);
     const line = (await client.query('SELECT ROUND($1::numeric * $2::numeric, 2) AS total, ROUND($1::numeric * $3::numeric, 2) AS cost', [item.quantity, unitPrice, product.cost_price])).rows[0];
     lines.push({ product, quantity: item.quantity, unitPrice, lineTotal: line.total, lineCost: line.cost });
@@ -386,7 +438,7 @@ export async function insertKadiwaSale(client, req, { encoderName, preparedOnPap
   for (const purchase of memberPurchases) {
     const member = buyerById.get(purchase.memberId);
     if (!member) throw badRequest('A member in the member purchases no longer exists.');
-    if (member.status !== 'active') throw badRequest(`${member.name} (${member.member_number}) is not an active member, so the purchase earns no points.`);
+    if (member.status !== 'active' && !recorded.members.has(purchase.memberId)) throw badRequest(`${member.name} (${member.member_number}) is not an active member, so the purchase earns no points.`);
   }
   const purchasedCents = memberPurchases.reduce((sum, purchase) => sum + purchase.amountCents, 0);
   const grossCents = groceries + (totals.Vegetables || 0) + (totals.Meat || 0);
@@ -394,16 +446,11 @@ export async function insertKadiwaSale(client, req, { encoderName, preparedOnPap
     throw badRequest(`The member purchases (PHP ${centsToString(purchasedCents)}) are more than the day's total sales (PHP ${centsToString(grossCents)}).`);
   }
 
-  const id = (await client.query(
-    `WITH day AS (SELECT COALESCE($8::date, ${SQL_TODAY}) AS sale_date)
-     INSERT INTO kadiwa_sales (id, sale_date, encoder_name, groceries, vegetables, meat, total_expenses, cost_of_goods, net_sales, created_by, status, branch_id)
-     SELECT 'S-' || TO_CHAR(day.sale_date, 'YYYY') || '-' || LPAD(nextval('kadiwa_sale_seq')::text, 5, '0'), day.sale_date,
-            $1, $2::numeric, $3::numeric, $4::numeric, $5::numeric, $9::numeric, $6::numeric, $7, $10, $11
-       FROM day
-     RETURNING id`,
-    [encoderName, centsToString(groceries), centsToString(totals.Vegetables || 0), centsToString(totals.Meat || 0), centsToString(expensesCents), centsToString(net), currentUserId(req), saleDate, centsToString(costCents), pending ? 'pending' : 'completed', branchId]
-  )).rows[0].id;
+  return { totals, groceries, net, costCents, lines, requested, byId, buyerById };
+}
 
+// Writes the goods, expenses, store items and members of a sale.
+async function writeSaleLines(client, id, { goods, expenseLines, memberPurchases, priced: { lines, buyerById } }) {
   if (goods.length) {
     const column = (key) => goods.map((good) => good[key]);
     await client.query(
@@ -438,6 +485,10 @@ export async function insertKadiwaSale(client, req, { encoderName, preparedOnPap
         memberPurchases.map((purchase) => buyerById.get(purchase.memberId).name.slice(0, 200)), memberPurchases.map((purchase) => centsToString(purchase.amountCents))]
     );
   }
+}
+
+// Takes the store items of a sale out of the stock; returns the products now at or below their reorder level.
+async function takeSaleStock(client, { requested, byId }) {
   const lowStock = [];
   for (const [productId, quantityCents] of requested) {
     const updated = await client.query(
@@ -448,30 +499,7 @@ export async function insertKadiwaSale(client, req, { encoderName, preparedOnPap
     if (!updated.rows[0]) throw conflict('Stock changed while saving the sale. Please try again.');
     if (Number(updated.rows[0].stock) <= Number(updated.rows[0].reorder_level)) lowStock.push(byId.get(productId).label);
   }
-  await createAuditLog({
-    client,
-    user: req.user,
-    action: pending ? 'KADIWA_SALE_SUBMITTED' : 'KADIWA_SALE_CREATED',
-    module: 'Kadiwa',
-    entityType: 'kadiwa_sale',
-    entityId: id,
-    description: pending ? `Vendor ${encoderName} sent Kadiwa sale ${id} for review` : `Recorded Kadiwa sale ${id}${encoderName ? ` by ${encoderName}` : ''}${preparedOnPaper && preparedOnPaper !== encoderName ? ` (prepared by ${preparedOnPaper} on the paper form)` : ''}`,
-    newValues: {
-      seller: encoderName, ...(preparedOnPaper ? { prepared_on_paper: preparedOnPaper } : {}), branch_id: branchId, sale_date: saleDate, total_expenses: centsToString(expensesCents), cost_of_goods: centsToString(costCents), net_sales: centsToString(net),
-      // The capital changes only when the sale counts: now, or when an administrator confirms a vendor's sale.
-      ...(pending ? { status: 'pending' } : { capital_change: capitalChange(net) }),
-      goods: goods.map((good) => ({ name: good.name, amount: good.amount })),
-      expenses: expenseLines.map((line) => ({ description: line.description, amount: line.amount })),
-      items: lines.map((line) => ({ id: line.product.id, name: line.product.label, quantity: line.quantity, unit_price: line.unitPrice, unit_cost: line.product.cost_price, line_total: line.lineTotal, line_cost: line.lineCost })),
-      member_purchases: memberPurchases.map((purchase) => ({ member_number: buyerById.get(purchase.memberId).member_number, name: buyerById.get(purchase.memberId).name, amount: centsToString(purchase.amountCents) })),
-    },
-    ...getRequestMeta(req),
-  });
-  if (lowStock.length) {
-    const branchName = (await client.query('SELECT name FROM kadiwa_branches WHERE id = $1', [branchId])).rows[0]?.name;
-    await notifyAdmins(client, { type: 'low_stock', title: 'Kadiwa stock is low', message: `${branchName ? `${branchName}: ` : ''}${lowStock.join(', ')} ${lowStock.length === 1 ? 'is' : 'are'} at or below the reorder level.`, severity: 'warning', link: '/kadiwa', entityType: 'kadiwa_sale', entityId: id, dedupeKey: `low-stock-${id}` });
-  }
-  return id;
+  return lowStock;
 }
 
 const MAX_MEMBER_PURCHASES = 200;
@@ -689,6 +717,20 @@ export async function createVendorKadiwaSale(req, res) {
   return res.status(201).json({ success: true, sale: withLines(sale.rows[0]) });
 }
 
+// Puts the store items of a sale back into the stock they were taken from.
+async function returnSaleStock(client, id) {
+  // Locked in a fixed order, like a sale locks them, so this cannot deadlock with one.
+  await client.query(
+    'SELECT id FROM kadiwa_inventory WHERE id IN (SELECT inventory_id FROM kadiwa_sale_items WHERE sale_id = $1) ORDER BY id FOR UPDATE', [id]
+  );
+  return (await client.query(
+    `WITH sold AS (SELECT inventory_id, SUM(quantity) AS quantity FROM kadiwa_sale_items WHERE sale_id = $1 GROUP BY inventory_id)
+     UPDATE kadiwa_inventory i SET stock = i.stock + sold.quantity, updated_at = NOW()
+     FROM sold WHERE sold.inventory_id = i.id
+     RETURNING i.id, i.name, sold.quantity`, [id]
+  )).rows;
+}
+
 // Confirming counts a vendor's sale in the totals, reports and net income;
 // rejecting sends it back with the reason (required). Either way the audit log
 // records the administrator who did it, and the vendor is told. Runs inside
@@ -705,16 +747,7 @@ async function reviewOneSale(client, req, id, decision, notes) {
   // A rejected sale's store items go back to the stock they were taken from.
   let returned = [];
   if (decision === 'reject') {
-    // Locked in a fixed order, like a sale locks them, so this cannot deadlock with one.
-    await client.query(
-      'SELECT id FROM kadiwa_inventory WHERE id IN (SELECT inventory_id FROM kadiwa_sale_items WHERE sale_id = $1) ORDER BY id FOR UPDATE', [id]
-    );
-    returned = (await client.query(
-      `WITH sold AS (SELECT inventory_id, SUM(quantity) AS quantity FROM kadiwa_sale_items WHERE sale_id = $1 GROUP BY inventory_id)
-       UPDATE kadiwa_inventory i SET stock = i.stock + sold.quantity, updated_at = NOW()
-       FROM sold WHERE sold.inventory_id = i.id
-       RETURNING i.id, i.name, sold.quantity`, [id]
-    )).rows;
+    returned = await returnSaleStock(client, id);
   }
   const net = toCents(sale.net_sales);
   const gross = toCents(sale.groceries) + toCents(sale.vegetables) + toCents(sale.meat);
@@ -773,6 +806,143 @@ export async function reviewKadiwaSales(req, res) {
   });
   const sales = await query(`${salesSelect} WHERE s.id = ANY($1::varchar[]) ORDER BY s.created_at, s.id`, [ids]);
   return res.json({ success: true, sales: sales.rows.map(withLines) });
+}
+
+// ----- Correcting saved sales --------------------------------------------------------------------
+// A sale typed wrong is edited or deleted by an administrator. Its stock, the
+// totals, the net income and the members' Kadiwa points all follow, and the
+// audit log keeps what it was. Only sales that count (completed): a vendor's
+// sale still waiting is confirmed or rejected instead.
+async function lockSavedSale(client, id) {
+  const locked = (await client.query('SELECT status FROM kadiwa_sales WHERE id = $1 FOR UPDATE', [id])).rows[0];
+  if (!locked) throw notFound(`Sale ${id} not found. It may have been deleted already.`);
+  if (locked.status !== 'completed') throw conflict(`Sale ${id} is ${locked.status === 'pending' ? 'still waiting for review: confirm or reject it' : 'rejected, so it is not counted'}.`);
+  return (await client.query(`${salesSelect} WHERE s.id = $1`, [id])).rows[0];
+}
+const saleGrossCents = (sale) => toCents(sale.groceries) + toCents(sale.vegetables) + toCents(sale.meat);
+// A sale as the audit log keeps it.
+const saleForAudit = (sale) => ({
+  sale_date: sale.saleDate, seller: sale.seller, branch_id: sale.branchId, total_sales: centsToString(saleGrossCents(sale)),
+  total_expenses: sale.totalExpenses, cost_of_goods: sale.costOfGoods, net_sales: sale.netSales,
+  goods: sale.goods, items: sale.items, expenses: sale.expenses, member_purchases: sale.memberPurchases,
+});
+const vendorTarget = (sale) => (sale.byVendor ? { targetUserId: sale.createdBy } : {});
+
+// PATCH /api/kadiwa/sales/:id { saleDate, goods, items, expenses, memberPurchases }
+// The whole sale as it should be; what is not on it any more is taken off. The
+// sale ID, the branch, and who recorded it stay. Category amounts of older sales
+// that no line accounts for stay as they are.
+export async function updateKadiwaSale(req, res) {
+  const id = cleanString(String(req.params.id ?? ''), 30);
+  const body = req.body || {};
+  for (const part of ['goods', 'items', 'expenses', 'memberPurchases']) {
+    if (!Array.isArray(body[part])) throw badRequest('Send the whole sale: its goods, store items, expenses and member purchases.');
+  }
+  const { saleDate, goods, expenseLines, expensesCents } = readSaleBody(body, { expensesOptional: true });
+  if (!saleDate) throw badRequest('Enter the date of the sales.');
+  const items = parseStoreItems(body.items);
+  const memberPurchases = parseMemberPurchases(body.memberPurchases);
+  await withTransaction(async (client) => {
+    const before = await lockSavedSale(client, id);
+    const manual = { Groceries: toCents(before.groceries), Vegetables: toCents(before.vegetables), Meat: toCents(before.meat) };
+    const group = (category) => (category === 'Other' ? 'Groceries' : category);
+    for (const good of before.goods) manual[group(good.category)] -= toCents(good.amount);
+    for (const item of before.items) manual[group(item.category)] -= toCents(item.lineTotal);
+    for (const key of Object.keys(manual)) manual[key] = Math.max(0, manual[key]);
+    if (!goods.length && !items.length && !expenseLines.length && Object.values(manual).every((cents) => cents === 0)) throw badRequest('Nothing is left on this sale. Delete the sale instead.');
+
+    const recorded = { items: new Map(), members: new Set(before.memberPurchases.map((line) => Number(line.memberId))) };
+    for (const item of before.items) if (!recorded.items.has(item.inventoryId)) recorded.items.set(item.inventoryId, { unitPrice: String(item.unitPrice), unitCost: item.unitCost === null ? null : String(item.unitCost) });
+
+    // Every product the sale had or will have, locked together in the one order sales lock them.
+    await client.query('SELECT id FROM kadiwa_inventory WHERE id = ANY($1::varchar[]) ORDER BY id FOR UPDATE', [[...new Set([...recorded.items.keys(), ...items.map((item) => item.inventoryId)])]]);
+    await returnSaleStock(client, id);
+    for (const table of ['kadiwa_sale_items', 'kadiwa_sale_goods', 'kadiwa_sale_expenses', 'kadiwa_sale_members']) await client.query(`DELETE FROM ${table} WHERE sale_id = $1`, [id]);
+    const priced = await priceSale(client, { manual, expensesCents, items, goods, memberPurchases, branchId: before.branchId, recorded });
+    await client.query(
+      `UPDATE kadiwa_sales SET sale_date = $2::date, groceries = $3::numeric, vegetables = $4::numeric, meat = $5::numeric,
+              total_expenses = $6::numeric, cost_of_goods = $7::numeric, net_sales = $8::numeric WHERE id = $1`,
+      [id, saleDate, centsToString(priced.groceries), centsToString(priced.totals.Vegetables || 0), centsToString(priced.totals.Meat || 0), centsToString(expensesCents), centsToString(priced.costCents), centsToString(priced.net)]
+    );
+    await writeSaleLines(client, id, { goods, expenseLines, memberPurchases, priced });
+    const lowStock = await takeSaleStock(client, priced);
+    const after = (await client.query(`${salesSelect} WHERE s.id = $1`, [id])).rows[0];
+    const change = toCents(after.netSales) - toCents(before.netSales);
+    await createAuditLog({
+      client, user: req.user, action: 'KADIWA_SALE_UPDATED', module: 'Kadiwa', entityType: 'kadiwa_sale', entityId: id,
+      description: `Edited Kadiwa sale ${id} of ${formatDateOnly(before.saleDate)}`,
+      oldValues: saleForAudit(before), newValues: { ...saleForAudit(after), ...(change ? { capital_change: capitalChange(change) } : {}) },
+      ...vendorTarget(before), ...getRequestMeta(req),
+    });
+    await notifyLowStock(client, id, before.branchId, lowStock);
+  });
+  const sale = await query(`${salesSelect} WHERE s.id = $1`, [id]);
+  return res.json({ success: true, sale: withLines(sale.rows[0]) });
+}
+
+// DELETE /api/kadiwa/sales/:id  A wrong or repeated sale: its store items go back
+// to the stock and its members lose the points it gave. A scanned form saved as
+// this sale goes back to review, so the paper can be saved again or deleted.
+export async function deleteKadiwaSale(req, res) {
+  const id = cleanString(String(req.params.id ?? ''), 30);
+  const result = await withTransaction(async (client) => {
+    const before = await lockSavedSale(client, id);
+    const returned = await returnSaleStock(client, id);
+    const scans = (await client.query(
+      `UPDATE document_scans SET review_status = 'needs_review', posted_module = NULL, posted_record_id = NULL, posted_at = NULL, posted_by = NULL,
+              posted_automatically = FALSE, undone_at = NOW(), undone_by = $2, undone_record_id = $1, updated_at = NOW()
+        WHERE posted_module = 'kadiwa' AND posted_record_id = $1 RETURNING id`,
+      [id, currentUserId(req)]
+    )).rows.map((row) => Number(row.id));
+    // Its items, goods, expenses and member purchases go with it.
+    await client.query('DELETE FROM kadiwa_sales WHERE id = $1', [id]);
+    await createAuditLog({
+      client, user: req.user, action: 'KADIWA_SALE_DELETED', module: 'Kadiwa', entityType: 'kadiwa_sale', entityId: id,
+      description: `Deleted Kadiwa sale ${id} of ${formatDateOnly(before.saleDate)} (PHP ${centsToString(saleGrossCents(before))})`,
+      oldValues: saleForAudit(before),
+      newValues: {
+        deleted: true, stock_returned: returned.map((row) => ({ id: row.id, name: row.name, quantity: row.quantity })),
+        ...(scans.length ? { scans_back_to_review: scans } : {}), capital_change: capitalChange(-toCents(before.netSales)),
+      },
+      ...vendorTarget(before), ...getRequestMeta(req),
+    });
+    return { id, stockReturned: returned.length, scansToReview: scans.length };
+  });
+  return res.json({ success: true, ...result });
+}
+
+// DELETE /api/kadiwa/member-points/:memberId?from&to&branch=all|<id>&sale=<sale ID>
+// Takes a member's purchases off the sales of the period shown (or off one
+// sale), with their Kadiwa points. The sales themselves, their totals and the
+// stock do not change.
+export async function deleteKadiwaMemberPoints(req, res) {
+  const memberId = Number(req.params.memberId);
+  if (!Number.isInteger(memberId) || memberId <= 0) throw badRequest('Choose a valid member.');
+  const { from, to } = readPointsPeriod(req.query);
+  const branchId = readBranchFilter(req.query.branch);
+  const saleId = cleanString(String(req.query.sale ?? ''), 30) || null;
+  const result = await withTransaction(async (client) => {
+    const found = (await client.query(
+      `SELECT p.id, p.sale_id, p.member_number, p.member_name, p.amount, TO_CHAR(ks.sale_date, 'YYYY-MM-DD') AS sale_date
+         FROM kadiwa_sale_members p JOIN kadiwa_sales ks ON ks.id = p.sale_id
+        WHERE p.member_id = $4 AND ($5::varchar IS NULL OR p.sale_id = $5) AND ${pointsWhere}
+        ORDER BY ks.id FOR UPDATE OF ks, p`,
+      [from, to, branchId, memberId, saleId]
+    )).rows;
+    if (!found.length) throw notFound('No purchases of this member were found. They may have been deleted already.');
+    await client.query('DELETE FROM kadiwa_sale_members WHERE id = ANY($1::bigint[])', [found.map((row) => row.id)]);
+    const cents = found.reduce((sum, row) => sum + toCents(row.amount), 0);
+    const points = (Math.round(cents / PESOS_PER_KADIWA_POINT) / 100).toFixed(2);
+    const { member_name: name, member_number: number } = found[found.length - 1];
+    await createAuditLog({
+      client, user: req.user, action: 'KADIWA_POINTS_DELETED', module: 'Kadiwa', entityType: 'member', entityId: String(memberId),
+      description: `Deleted ${points} Kadiwa points of ${name} (${number}) from ${found.length === 1 ? `sale ${found[0].sale_id}` : `${found.length} sales`}`,
+      oldValues: { points, amount: centsToString(cents), purchases: found.map((row) => ({ sale: row.sale_id, sale_date: row.sale_date, amount: row.amount })) },
+      newValues: { deleted: true }, ...getRequestMeta(req),
+    });
+    return { purchases: found.length, amount: centsToString(cents), points };
+  });
+  return res.json({ success: true, ...result });
 }
 
 // The inventory a product is in (groceries or goods); `fallback` when not sent.

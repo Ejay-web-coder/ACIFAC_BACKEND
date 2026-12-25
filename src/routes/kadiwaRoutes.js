@@ -5,6 +5,8 @@ import {
   createKadiwaBranch,
   createKadiwaSale,
   deleteInventoryItem,
+  deleteKadiwaMemberPoints,
+  deleteKadiwaSale,
   getKadiwaAnalytics,
   getKadiwaMemberPoints,
   listKadiwaMemberPoints,
@@ -20,6 +22,7 @@ import {
   updateInventoryItem,
   updateKadiwaBranch,
   updateKadiwaBranchCapital,
+  updateKadiwaSale,
 } from '../controllers/kadiwaController.js';
 
 const router = express.Router();
@@ -41,9 +44,14 @@ router.get('/sales', listKadiwaSales);
 // The members who bought at the store and their Kadiwa points (1 per PHP 100; not the patronage refund).
 router.get('/member-points', listKadiwaMemberPoints);
 router.get('/member-points/:memberId', getKadiwaMemberPoints);
+// A member's points taken off, for the period shown or for one sale (?sale=).
+router.delete('/member-points/:memberId', deleteKadiwaMemberPoints);
 // The Kadiwa chart and products of one branch or all.
 router.get('/analytics', getKadiwaAnalytics);
 router.post('/sales', createKadiwaSale);
+// A sale typed wrong: corrected, or deleted with its stock put back.
+router.patch('/sales/:id', updateKadiwaSale);
+router.delete('/sales/:id', deleteKadiwaSale);
 // A vendor's sale: confirmed (then counted) or rejected with the reason.
 router.post('/sales/:id/review', reviewKadiwaSale);
 // A vendor's report for a day sent in several parts, reviewed together.

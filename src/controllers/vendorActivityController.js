@@ -20,6 +20,8 @@ const ACTIONS = {
   KADIWA_SALE_SUBMITTED: ['sales', 'Sale sent for review'],
   KADIWA_SALE_CONFIRMED: ['sales', 'Sale confirmed'],
   KADIWA_SALE_REJECTED: ['sales', 'Sale rejected'],
+  KADIWA_SALE_UPDATED: ['sales', 'Sale corrected'],
+  KADIWA_SALE_DELETED: ['sales', 'Sale deleted'],
 };
 export const VENDOR_ACTIVITY_CATEGORIES = { security: 'Sign-in & account', sales: 'Sales' };
 const actionsIn = (category) => Object.entries(ACTIONS).filter(([, [group]]) => group === category).map(([action]) => action);
@@ -38,6 +40,8 @@ function describe(row, mine, username) {
     case 'KADIWA_SALE_SUBMITTED': return `You sent sale ${sale} for the office to confirm.`;
     case 'KADIWA_SALE_CONFIRMED': return `The office confirmed your sale ${sale}.${row.new_values?.notes ? ` Note: ${row.new_values.notes}` : ''}`;
     case 'KADIWA_SALE_REJECTED': return `The office rejected your sale ${sale}${row.new_values?.reason ? `: ${row.new_values.reason}` : '.'}`;
+    case 'KADIWA_SALE_UPDATED': return `The office corrected your sale ${sale}.`;
+    case 'KADIWA_SALE_DELETED': return `The office deleted your sale ${sale}.`;
     default: return row.description || '';
   }
 }

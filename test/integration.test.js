@@ -1924,6 +1924,88 @@ test('kadiwa: member purchases on a sale earn Kadiwa points, listed per member',
   assert.equal((await admin.get('/api/kadiwa/member-points/999999')).status, 404);
 });
 
+test('kadiwa: a wrong sale is edited or deleted, and a member\'s points are deleted', { skip }, async () => {
+  const { todayDateOnly } = await import('../src/utils/dates.js');
+  const today = todayDateOnly();
+  const url = '/api/kadiwa/sales';
+  const added = await admin.post('/api/kadiwa/inventory', { items: [
+    { name: 'Zz Fix Soap', unit: 'pc', stock: '10', price: '25', costPrice: '20', reorderLevel: '1' },
+    { name: 'Zz Fix Pork', unit: 'kg', kind: 'goods', stock: '10', costPrice: '300', reorderLevel: '1', category: 'Meat' },
+  ] });
+  assert.equal(added.status, 201, JSON.stringify(added.data));
+  const [soap, pork] = ['Zz Fix Soap', 'Zz Fix Pork'].map((name) => added.data.items.find((item) => item.name === name));
+  const stock = async (id) => Number((await pool.query('SELECT stock FROM kadiwa_inventory WHERE id = $1', [id])).rows[0].stock);
+  const netTotal = async () => Number((await admin.get('/api/kadiwa')).data.summary.totalNetSales);
+  const netBefore = await netTotal();
+  const sale = (await admin.post(url, {
+    saleDate: today, items: [{ inventoryId: soap.id, quantity: '4' }, { inventoryId: pork.id, quantity: '2', price: '400' }],
+    expenses: [{ description: 'Ice', amount: '50' }], memberPurchases: [{ memberId: state.memberId, amount: '300' }],
+  })).data.sale;
+  assert.deepEqual([await stock(soap.id), await stock(pork.id), Number(sale.netSales)], [6, 8, 170]);
+
+  // The soap's prices change and it leaves the inventory; the sale keeps what it was sold at.
+  assert.equal((await admin.patch(`/api/kadiwa/inventory/${soap.id}`, { name: 'Zz Fix Soap', unit: 'pc', price: '99', costPrice: '90' })).status, 200);
+  assert.equal((await admin.request('DELETE', `/api/kadiwa/inventory/${soap.id}`)).status, 200);
+  const edit = {
+    saleDate: '2026-12-01', goods: [], items: [{ inventoryId: soap.id, quantity: '10' }, { inventoryId: pork.id, quantity: '1', price: '410' }],
+    expenses: [], memberPurchases: [{ memberId: state.memberId, amount: '200' }],
+  };
+  assert.equal((await admin.patch(`${url}/${sale.id}`, { saleDate: today })).status, 400, 'the whole sale is sent');
+  assert.equal((await admin.patch(`${url}/NOPE`, edit)).status, 404);
+  assert.equal((await admin.patch(`${url}/${sale.id}`, { ...edit, items: [], expenses: [] , memberPurchases: [] })).status, 400, 'nothing left');
+  // More than the stock with the sale's own put back: refused, and nothing changes.
+  assert.equal((await admin.patch(`${url}/${sale.id}`, { ...edit, items: [{ inventoryId: soap.id, quantity: '11' }] })).status, 409);
+  assert.match((await admin.patch(`${url}/${sale.id}`, { ...edit, memberPurchases: [{ memberId: state.memberId, amount: '5000' }] })).data.message, /more than the day's total sales/);
+  assert.deepEqual([await stock(soap.id), await stock(pork.id)], [6, 8]);
+  const saved = await admin.patch(`${url}/${sale.id}`, edit);
+  assert.equal(saved.status, 200, JSON.stringify(saved.data));
+  const after = saved.data.sale;
+  assert.deepEqual([after.id, after.saleDate, after.seller, Number(after.groceries), Number(after.meat), Number(after.costOfGoods), Number(after.totalExpenses), Number(after.netSales)],
+    [sale.id, '2026-12-01', sale.seller, 250, 410, 500, 0, 160]);
+  assert.deepEqual([after.expenses.length, Number(after.memberPurchases[0].points)], [0, 2]);
+  assert.deepEqual([await stock(soap.id), await stock(pork.id)], [0, 9]);
+  assert.equal(Math.round((await netTotal() - netBefore) * 100), 16000);
+  const log = (await pool.query(`SELECT old_values, new_values FROM audit_logs WHERE action = 'KADIWA_SALE_UPDATED' AND entity_id = $1`, [sale.id])).rows;
+  assert.deepEqual([log.length, log[0].old_values.net_sales, log[0].new_values.capital_change], [1, '170.00', '-10.00']);
+
+  // Amounts of a sale that no line accounts for stay when it is edited.
+  const older = (await admin.post(url, { saleDate: today, vegetablesPrice: '100', goods: [{ name: 'PORK', unit: 'KILO', price: '400', quantity: '1' }], expenses: [] })).data.sale;
+  const olderEdited = await admin.patch(`${url}/${older.id}`, { saleDate: today, goods: [{ name: 'PORK', unit: 'KILO', price: '400', quantity: '2' }], items: [], expenses: [], memberPurchases: [{ memberId: state.memberId, amount: '100' }, { memberId: state.secondMemberId, amount: '50' }] });
+  assert.deepEqual([Number(olderEdited.data.sale.meat), Number(olderEdited.data.sale.vegetables)], [800, 100]);
+
+  // A member's points: off one sale, then all of the period shown. The sales stay.
+  const pointsUrl = `/api/kadiwa/member-points/${state.memberId}`;
+  assert.equal((await member.request('DELETE', pointsUrl)).status, 403);
+  const one = await admin.request('DELETE', `${pointsUrl}?sale=${older.id}`);
+  assert.equal(one.status, 200, JSON.stringify(one.data));
+  assert.deepEqual([one.data.purchases, one.data.points], [1, '1.00']);
+  assert.deepEqual((await pool.query('SELECT member_id FROM kadiwa_sale_members WHERE sale_id = $1', [older.id])).rows.map((row) => row.member_id), [state.secondMemberId]);
+  assert.equal((await admin.request('DELETE', `${pointsUrl}?sale=${older.id}`)).status, 404);
+  assert.equal((await admin.request('DELETE', `${pointsUrl}?from=2026-12-01&to=2026-12-01`)).data.purchases, 1);
+  assert.ok(!(await admin.get('/api/kadiwa/member-points?from=2026-12-01&to=2026-12-01')).data.members.some((row) => row.memberId === state.memberId));
+  assert.equal((await pool.query('SELECT net_sales FROM kadiwa_sales WHERE id = $1', [sale.id])).rows[0].net_sales, '160.00');
+
+  // Deleted: the stock is back, the lines and totals are gone, its scan returns to review.
+  const scan = (await pool.query(`INSERT INTO document_scans (original_file_name, stored_file_path, mime_type, file_size, file_sha256, detected_document_type, review_status, posted_module, posted_record_id, posted_at)
+    VALUES ('fix.jpg', '', 'image/jpeg', 1, REPEAT('f', 64), 'Kadiwa Daily Sales Form', 'posted', 'kadiwa', $1, NOW()) RETURNING id`, [sale.id])).rows[0].id;
+  assert.equal((await member.request('DELETE', `${url}/${sale.id}`)).status, 403);
+  const removed = await admin.request('DELETE', `${url}/${sale.id}`);
+  assert.equal(removed.status, 200, JSON.stringify(removed.data));
+  assert.deepEqual([removed.data.stockReturned, removed.data.scansToReview], [2, 1]);
+  assert.deepEqual([await stock(soap.id), await stock(pork.id)], [10, 10]);
+  assert.equal((await pool.query('SELECT 1 FROM kadiwa_sale_items WHERE sale_id = $1', [sale.id])).rowCount, 0);
+  assert.deepEqual((await pool.query('SELECT review_status, posted_at FROM document_scans WHERE id = $1', [scan])).rows[0], { review_status: 'needs_review', posted_at: null });
+  await pool.query('DELETE FROM document_scans WHERE id = $1', [scan]);
+  assert.equal((await admin.request('DELETE', `${url}/${sale.id}`)).status, 404);
+  assert.equal((await admin.request('DELETE', `${url}/${older.id}`)).status, 200);
+  assert.equal(Math.round((await netTotal() - netBefore) * 100), 0, 'as if never saved');
+  // A vendor's sale still waiting is reviewed, not edited or deleted here.
+  await pool.query(`INSERT INTO kadiwa_sales (id, encoder_name, status) VALUES ('S-WAIT', 'Vendor', 'pending')`);
+  assert.equal((await admin.request('DELETE', `${url}/S-WAIT`)).status, 409);
+  assert.equal((await admin.patch(`${url}/S-WAIT`, edit)).status, 409);
+  await pool.query(`DELETE FROM kadiwa_sales WHERE id = 'S-WAIT'`);
+});
+
 test('kadiwa vendors: an administrator makes the account; the vendor\'s sales count only once an administrator confirms them', { skip }, async () => {
   const { todayDateOnly } = await import('../src/utils/dates.js');
   const today = todayDateOnly();
