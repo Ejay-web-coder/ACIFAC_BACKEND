@@ -507,6 +507,12 @@ export async function getDashboard(req, res) {
         (SELECT COALESCE(SUM(balance), 0) FROM loans WHERE status IN ('active', 'overdue')) AS "outstandingLoans",
         -- The capital card: members' paid-up share capital (terminated members left out) and savings balances.
         (SELECT COALESCE(SUM(total), 0) FROM (${MEMBER_SHARE_TOTALS}) shares) AS "shareCapital",
+        -- The Share Capital card: what the members had paid up to December 31 of the year before the
+        -- operation year, and what they added in it (same members as above, by contribution date).
+        (SELECT COALESCE(SUM(sc.amount), 0) FROM share_contributions sc JOIN members m ON m.id = sc.member_id
+          WHERE m.status <> 'archived' AND sc.contribution_date < $1::date) AS "shareCapitalCarried",
+        (SELECT COALESCE(SUM(sc.amount), 0) FROM share_contributions sc JOIN members m ON m.id = sc.member_id
+          WHERE m.status <> 'archived' AND sc.contribution_date BETWEEN $1::date AND $2::date) AS "shareCapitalAdded",
         (SELECT COALESCE(SUM(${signedSavings('st')}), 0) FROM savings_transactions st) AS "savings",
         -- Loan cash: payments collected less the amounts released. A restructuring's deduction is a
         -- payment on the old loan, so only what the member received leaves the cooperative.
@@ -521,7 +527,7 @@ export async function getDashboard(req, res) {
         (SELECT COUNT(*)::int FROM payment_submissions WHERE status = 'pending') AS "pendingOnlinePayments",
         (SELECT COUNT(*)::int FROM machinery_operations WHERE status = 'scheduled') AS "scheduledOperations",
         (SELECT COUNT(*)::int FROM kadiwa_inventory WHERE stock <= reorder_level AND deleted_at IS NULL) AS "lowStockItems"
-    `),
+    `, [`${year}-01-01`, `${year}-12-31`]),
     // Members by their share capital now, in bands (the top one PHP 20,000 and up).
     query(`
       WITH totals AS (${MEMBER_SHARE_TOTALS})
@@ -559,6 +565,8 @@ export async function getDashboard(req, res) {
       ...row,
       outstandingLoans: toNumber(row.outstandingLoans),
       shareCapital: toNumber(row.shareCapital),
+      // The Share Capital card: carried = up to December 31 of the year before, added = in the operation year.
+      shareCapitalByYear: { year, carried: toNumber(row.shareCapitalCarried), added: toNumber(row.shareCapitalAdded) },
       savings: toNumber(row.savings),
       kadiwaCapital: toNumber(row.kadiwaCapital),
       // The cooperative's capital: the cash it holds, all time. Money comes in

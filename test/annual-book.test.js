@@ -189,6 +189,12 @@ test('operation year: the dashboard counts the year picked; balances carry over'
   assert.equal(stats.capital.total, all.capital.total);
   assert.equal(stats.savings, all.savings);
   assert.equal(stats.shareCapital, all.shareCapital);
+  // The Share Capital card: up to December 31 of the year before, plus the PHP 500 paid in the year.
+  assert.equal(stats.shareCapitalByYear.year, YEAR);
+  assert.equal(stats.shareCapitalByYear.added, 500);
+  assert.ok(stats.shareCapitalByYear.carried + stats.shareCapitalByYear.added <= all.shareCapital);
+  const now = all.shareCapitalByYear;
+  assert.equal(Math.round((now.carried + now.added) * 100), Math.round(all.shareCapital * 100));
   assert.equal((await admin.get('/api/admin/dashboard?year=19')).status, 400);
 });
 
