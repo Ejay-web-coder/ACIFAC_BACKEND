@@ -3394,6 +3394,7 @@ test('dashboard and analytics use real data', { skip }, async () => {
         AND NOT EXISTS (SELECT 1 FROM machinery_services s WHERE s.rental_request_id = mo.rental_request_id))
     + (SELECT COALESCE(SUM(amount_paid), 0) FROM machinery_services)
     + (SELECT COALESCE(SUM(other_income), 0) FROM machinery_period_balances)
+    + (SELECT COALESCE(SUM(amount), 0) FROM machinery_bag_sales)
     - (SELECT COALESCE(SUM(amount), 0) FROM machinery_expenses) AS net`)).rows[0].net;
   assert.equal(parts.machinery, Number(machinery));
   // The card lists the statutory funds set aside from that net income.

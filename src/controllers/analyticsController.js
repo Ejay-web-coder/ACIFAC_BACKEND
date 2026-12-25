@@ -608,7 +608,7 @@ export async function getDashboard(req, res) {
       })(),
       year,
       netIncome: centsToNumber(income.total),
-      overallIncome: { year: ledger.year, exists: ledger.exists, receipts: centsToNumber(ledger.receipts), disbursements: centsToNumber(ledger.disbursements), net: centsToNumber(ledger.net) },
+      overallIncome: { year: ledger.year, exists: ledger.exists, beginning: centsToNumber(ledger.beginning ?? 0), receipts: centsToNumber(ledger.receipts), disbursements: centsToNumber(ledger.disbursements), net: centsToNumber(ledger.net) },
       netIncomeBreakdown: Object.fromEntries(Object.entries(income.parts).map(([key, cents]) => [key, centsToNumber(cents)])),
       // Others by source: the year's (Net Income of Operation) and all time (Capital).
       othersBreakdown: Object.fromEntries(Object.entries(income.others).map(([key, cents]) => [key, centsToNumber(cents)])),
