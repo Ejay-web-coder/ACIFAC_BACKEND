@@ -1,5 +1,6 @@
 import { createDedicatedClient, query } from '../config/db.js';
 import { loadSession, lockIdleSession } from '../middleware/auth.js';
+import { keepAlive } from '../utils/background.js';
 import { getRequestMeta } from '../utils/http.js';
 
 // Live updates: PostgreSQL triggers call pg_notify('acifac_events', {table, op,
@@ -18,6 +19,8 @@ const ADMIN_ONLY_TABLES = new Set([
 // activities; attendance rows reach only the member they belong to.
 // The cooperative's GCash and Maya accounts (Pay online) too.
 const PUBLIC_TABLES = new Set(['machinery', 'announcements', 'activities', 'payment_channels']);
+// The About pages (org chart, mission and vision, policies, legal documents) are open to every signed-in user.
+const ABOUT_TABLES = new Set(['org_chart_entries', 'org_chart_committees', 'about_content', 'policies', 'legal_documents']);
 const HEARTBEAT_MS = 25000;
 
 const connections = new Set();
@@ -28,6 +31,7 @@ let stopped = false;
 
 export function canReceiveEvent(user, event) {
   if (!user || !event?.table) return false;
+  if (ABOUT_TABLES.has(event.table)) return true;
   if (user.role === 'ADMIN') return event.table !== 'notifications' || Number(event.userId) === Number(user.user_id);
   // A Kadiwa vendor follows their sales (confirmed or rejected), the store's stock and their notifications.
   if (user.role === 'VENDOR') return event.table === 'kadiwa_sales' || event.table === 'kadiwa_inventory' || (event.table === 'notifications' && Number(event.userId) === Number(user.user_id));
@@ -36,6 +40,30 @@ export function canReceiveEvent(user, event) {
   if (event.table === 'notifications') return Number(event.userId) === Number(user.user_id);
   return event.memberId !== undefined && event.memberId !== null && Number(event.memberId) === Number(user.member_id);
 }
+
+// For a module whose tables have no live-update trigger (the Cash Ledger, kept
+// separate from the rest): after a request that saved something, announces the
+// change under one name, the way the trigger does. A failure only delays the
+// refresh of other open pages, so it never fails the request.
+export const announceChanges = (name) => (req, res, next) => {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
+  keepAlive(new Promise((resolve) => {
+    let done = false;
+    const announce = () => {
+      if (done) return;
+      done = true;
+      if (res.statusCode >= 400) { resolve(); return; }
+      resolve(query(
+        `WITH logged AS (INSERT INTO data_changes (table_name, op) VALUES ($1, 'UPDATE') RETURNING id)
+         SELECT pg_notify('acifac_events', $2) FROM logged`,
+        [name, JSON.stringify({ table: name, op: 'UPDATE' })]
+      ).catch((error) => console.error(`Live update for ${name} not sent:`, error.message)));
+    };
+    res.once('finish', announce);
+    res.once('close', announce);
+  }));
+  return next();
+};
 
 export function broadcast(event) {
   const message = `event: change\ndata: ${JSON.stringify({ table: event.table, op: event.op })}\n\n`;

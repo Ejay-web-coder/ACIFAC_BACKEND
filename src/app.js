@@ -36,7 +36,7 @@ import { afsRoutes } from './afs/routes.js';
 import { flushPushOutbox, pushAfterResponse } from './services/pushService.js';
 import { refreshDuesReminders } from './services/dues.js';
 import { refreshLoyaltyMilestones } from './services/loyalty.js';
-import { isListening } from './services/events.js';
+import { announceChanges, isListening } from './services/events.js';
 import { refreshLoanStatuses } from './services/loanService.js';
 import { refreshRentalStatuses } from './controllers/machineryController.js';
 import { retryDueScans } from './controllers/ocrController.js';
@@ -126,7 +126,7 @@ export function createApp() {
   app.use('/api/pcic-income', pcicIncomeRoutes);
   app.use('/api/payment-submissions', paymentSubmissionRoutes);
   app.use('/api/payment-channels', paymentChannelRoutes);
-  app.use('/api/cash-ledger', cashLedgerRoutes);
+  app.use('/api/cash-ledger', announceChanges('cash_ledger'), cashLedgerRoutes);
   app.use('/api/financial-records', financialRecordRoutes);
   app.use('/api/distributions', distributionRoutes);
   app.use('/api/annual-book', annualBookRoutes);
