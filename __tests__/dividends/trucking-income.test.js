@@ -33,12 +33,33 @@ describe('Trucking net income (the trucking record saved under Operations > Truc
     expect(truckingNetIncomeCentsOf(book(sheet([typed])))).toBe(300050);
   });
 
-  test('a period counts the trips dated in it; undated trips count only with no period', () => {
-    const rows = [trip({ date: '2025-12-20' }), trip({ date: '2026-01-10' }), trip()];
+  test('a period counts the trips dated in it', () => {
+    const rows = [trip({ date: '2025-12-20' }), trip({ date: '2026-01-10' }), trip({ date: '2026-02-01' })];
     const record = book(sheet(rows));
     expect(truckingNetIncomeCentsOf(record)).toBe(3 * 272000);
-    expect(truckingNetIncomeCentsOf(record, { from: '2026-01-01', to: '2026-12-31' })).toBe(272000);
+    expect(truckingNetIncomeCentsOf(record, { from: '2026-01-01', to: '2026-12-31' })).toBe(2 * 272000);
     expect(truckingNetIncomeCentsOf(record, { to: '2025-12-31' })).toBe(272000);
+  });
+
+  test('a trip without a date counts on the date of the nearest dated row above it, as on the sheet', () => {
+    // As the office writes it: the date once, the trips under it left blank.
+    const rows = [trip({ date: '2025-12-20' }), trip(), trip({ date: '2026-03-23' }), trip(), trip(), row('BACKLOAD', { fare: '1', netKg: '1000' })];
+    const record = book(sheet(rows));
+    // 2026: the dated trip, the next trip, and the last trip with its backload (2,720 + 2,720 + 3,400).
+    expect(truckingNetIncomeCentsOf(record, { from: '2026-01-01', to: '2026-12-31' })).toBe(272000 + 272000 + 340000);
+    expect(truckingNetIncomeCentsOf(record, { to: '2025-12-31' })).toBe(2 * 272000);
+  });
+
+  test('edge case: trips with no date on or above them count only with no period', () => {
+    const rows = [trip(), trip({ date: '2026-01-10' })];
+    const record = book(sheet(rows));
+    expect(truckingNetIncomeCentsOf(record)).toBe(2 * 272000);
+    expect(truckingNetIncomeCentsOf(record, { from: '2026-01-01', to: '2026-12-31' })).toBe(272000);
+  });
+
+  test('a date does not carry over from one sheet (truck) to the next', () => {
+    const record = book(sheet([trip({ date: '2026-01-10' })]), sheet([trip()]));
+    expect(truckingNetIncomeCentsOf(record, { from: '2026-01-01', to: '2026-12-31' })).toBe(272000);
   });
 
   test('a backload without a date counts on the date of its trip', () => {

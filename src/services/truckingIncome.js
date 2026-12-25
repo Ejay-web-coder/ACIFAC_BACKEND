@@ -12,8 +12,10 @@ import { query } from '../config/db.js';
 //   Net income     = Maintenance + Coop (or what was typed over it)
 // A BACKLOAD row belongs to the trip above it; the trip's shares are on its
 // last row. Only a saved record counts: a draft kept in one browser does not.
-// A row counts on its own date, else the date of the first row of its trip; an
-// undated row counts only when no period is asked (from and to both null).
+// A row counts on its own date, else the date of the nearest dated row above it
+// on the same sheet, as the office writes the date once for the rows under it;
+// a row with no date on or above it counts only when no period is asked (from
+// and to both null).
 
 const DEFAULT_RATES = { maintenancePercent: '20', driverPercent: '40' };
 const text = (value) => (typeof value === 'string' ? value : '');
@@ -41,6 +43,14 @@ export function sheetNetIncomes(sheet) {
   const typed = (row, key) => parseAmount(row.values?.[key]);
   const manual = (row, key) => row.manual?.[key] === true;
   const result = [];
+  // Each filled row's date: its own, else the nearest dated row's above it.
+  const dates = new Map();
+  let lastDate = '';
+  for (const row of rows) {
+    if (isEmptyRow(row)) continue;
+    if (text(row.date)) lastDate = text(row.date);
+    dates.set(row, lastDate);
+  }
 
   const computeTrip = (trip) => {
     const pamasahe = trip.map((row) => {
@@ -62,7 +72,7 @@ export function sheetNetIncomes(sheet) {
       const netIncome = manual(row, 'netIncome')
         ? typed(row, 'netIncome')
         : maintenance === null && coop === null ? null : round((maintenance ?? 0) + (coop ?? 0));
-      if (!isEmptyRow(row)) result.push({ netIncome, date: text(row.date) || text(trip[0].date) });
+      if (!isEmptyRow(row)) result.push({ netIncome, date: dates.get(row) ?? '' });
     });
   };
 
