@@ -1,4 +1,5 @@
 import { query } from '../config/db.js';
+import { adminAndMemberPair } from '../utils/auth.js';
 import { normalizePhilippineMobile } from '../utils/phone.js';
 
 // The email and mobile number an account is known by, for signing in and for
@@ -19,7 +20,10 @@ export async function findAccountsByEmail(email, db = { query }) {
     `${accountSelect} WHERE LOWER(u.email) = $1 OR LOWER(TRIM(m.email)) = $1 ORDER BY u.id`,
     [address]
   )).rows;
-  // The login email is unique, so an account signed in with it is never ambiguous.
+  // An administrator who is also a member: both their accounts, though the
+  // member account may have the email on its member record only.
+  if (adminAndMemberPair(rows)) return rows;
+  // Otherwise the login email is on one account, so an account signed in with it is never ambiguous.
   const byLoginEmail = rows.filter((row) => String(row.email ?? '').toLowerCase() === address);
   return byLoginEmail.length ? byLoginEmail : rows;
 }

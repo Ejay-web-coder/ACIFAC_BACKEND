@@ -13,10 +13,13 @@ import { isSmsConfigured, sendSmsSafely } from '../services/smsService.js';
 // Administrator accounts, made in Manage Users. Every administrator has the
 // one ADMIN role but their own name and position in the cooperative, both
 // required; the audit log records each action under them (see audit.js).
-// The email and mobile number must belong to no other account or member
-// record, since administrators sign in and reset their password with them,
-// and they are proved with a one-time code sent to each (the number only when
-// text messages are set up).
+// The email and mobile number must belong to no other account, since
+// administrators sign in and reset their password with them, and they are
+// proved with a one-time code sent to each (the number only when text messages
+// are set up). One exception: an administrator who is also a member (one
+// person, two accounts) may have the email and number of their own member
+// record. They sign in to either account with them; the password they type
+// decides which one opens (authController.js findUserByIdentifier).
 
 // The cooperative's offices offered in the form; any other position is typed in ("Other").
 export const ADMIN_POSITIONS = ['Chairperson', 'Vice Chairperson', 'Secretary'];
@@ -44,25 +47,50 @@ function readPhone(value) {
   return phone;
 }
 
-// Why an email or number cannot be the new administrator's: another login
-// account, or a member's record (the member would sign in with it), has it.
-// exceptUserId: the administrator's own account, when they change their email or number in Settings.
-export async function emailConflict(email, db = { query }, exceptUserId = null) {
-  const account = (await findAccountsByEmail(email, db)).find((row) => Number(row.id) !== Number(exceptUserId));
-  if (account) return `This email is already used by ${account.role === 'ADMIN' ? 'administrator' : 'the account of'} ${nameOf(account)}.`;
-  const member = (await db.query(`SELECT member_number, first_name, last_name FROM members WHERE LOWER(TRIM(email)) = $1 LIMIT 1`, [email])).rows[0];
-  if (member) return `This email is in the record of member ${member.first_name} ${member.last_name} (${member.member_number}). Use the new administrator's own email.`;
-  return null;
+const memberLabel = (row) => `${row.first_name} ${row.last_name} (${row.member_number})`;
+
+// Who has an email or number already: { problem } when it cannot be the
+// administrator's, { member } (id and label) when it is in the record of one
+// member only, so the new administrator may be that member, or {} when it is free.
+// A problem: another administrator or a vendor has it, or several members do
+// (a family sharing a number). exceptUserId: the administrator's own account,
+// when they change their email or number in Settings.
+async function holderOf(kind, value, db = { query }, exceptUserId = null) {
+  const what = kind === 'phone' ? 'mobile number' : 'email';
+  const accounts = (kind === 'phone' ? await findAccountsByPhone(value, db) : await findAccountsByEmail(value, db))
+    .filter((row) => Number(row.id) !== Number(exceptUserId));
+  const other = accounts.find((row) => row.role !== 'MEMBER' || !row.member_id);
+  if (other) return { problem: `This ${what} is already used by ${other.role === 'ADMIN' ? 'administrator' : 'the account of'} ${nameOf(other)}.` };
+  const ids = [...new Set(accounts.map((row) => Number(row.member_id)))];
+  const members = kind === 'phone'
+    ? (await db.query(
+      `SELECT id, member_number, first_name, last_name, phone FROM members WHERE regexp_replace(COALESCE(phone, ''), '\\D', '', 'g') LIKE '%' || $1 OR id = ANY($2::bigint[]) ORDER BY id`,
+      [value.slice(-10), ids]
+    )).rows.filter((row) => normalizePhilippineMobile(row.phone) === value || ids.includes(Number(row.id)))
+    : (await db.query(
+      `SELECT id, member_number, first_name, last_name FROM members WHERE LOWER(TRIM(email)) = $1 OR id = ANY($2::bigint[]) ORDER BY id`,
+      [value, ids]
+    )).rows;
+  const holders = [...new Map(members.map((row) => [Number(row.id), row])).values()];
+  if (holders.length > 1) {
+    return { problem: `This ${what} is in the records of several members (${holders.map(memberLabel).join(', ')}). Use the new administrator's own ${what}.` };
+  }
+  if (accounts.length > 1) return { problem: `This ${what} is already used by ${accounts.length} accounts. Use the new administrator's own ${what}.` };
+  return holders[0] ? { member: { id: Number(holders[0].id), label: memberLabel(holders[0]) } } : {};
 }
 
-export async function phoneConflict(phone, db = { query }, exceptUserId = null) {
-  const account = (await findAccountsByPhone(phone, db)).find((row) => Number(row.id) !== Number(exceptUserId));
-  if (account) return `This mobile number is already used by ${account.role === 'ADMIN' ? 'administrator' : 'the account of'} ${nameOf(account)}.`;
-  const member = (await db.query(
-    `SELECT member_number, first_name, last_name, phone FROM members WHERE regexp_replace(COALESCE(phone, ''), '\\D', '', 'g') LIKE '%' || $1`, [phone.slice(-10)]
-  )).rows.find((row) => normalizePhilippineMobile(row.phone) === phone);
-  if (member) return `This mobile number is in the record of member ${member.first_name} ${member.last_name} (${member.member_number}). Use the new administrator's own number.`;
-  return null;
+// The email of one member with the number of another: they are not one person.
+function mixedMembers(email, phone) {
+  if (!email?.member || !phone?.member || email.member.id === phone.member.id) return null;
+  return `The email is in the record of member ${email.member.label} and the mobile number in that of ${phone.member.label}. An administrator can share them only with their own member record.`;
+}
+
+// Why an email and number cannot be an administrator's together, or null.
+export async function contactConflict({ email, phone }, db = { query }, exceptUserId = null) {
+  const byEmail = email ? await holderOf('email', email, db, exceptUserId) : {};
+  if (byEmail.problem) return byEmail.problem;
+  const byPhone = phone ? await holderOf('phone', phone, db, exceptUserId) : {};
+  return byPhone.problem || mixedMembers(byEmail, byPhone);
 }
 
 async function usernameConflict(username, db = { query }) {
@@ -75,12 +103,18 @@ async function usernameConflict(username, db = { query }) {
 // (smsAvailable is always false): it is only checked against other accounts and members.
 export async function checkAdminContact(req, res) {
   const result = { smsAvailable: false, emailAvailable: isEmailConfigured() };
+  // member: the member whose record has it (allowed, and named in the form).
+  const shown = (holder) => ({ problem: holder.problem ?? null, member: holder.member?.label ?? null });
   const email = cleanString(req.query.email, 255).toLowerCase();
-  if (email) result.email = EMAIL.test(email) ? { problem: await emailConflict(email) } : { problem: 'Enter a valid email address.' };
+  const byEmail = email && EMAIL.test(email) ? await holderOf('email', email) : null;
+  if (email) result.email = byEmail ? shown(byEmail) : { problem: 'Enter a valid email address.' };
   const rawPhone = cleanString(req.query.phone, 30);
   if (rawPhone) {
     const phone = normalizePhilippineMobile(rawPhone);
-    result.phone = phone ? { problem: await phoneConflict(phone) } : { problem: 'Enter a valid mobile number, like 0917 123 4567.' };
+    const byPhone = phone ? await holderOf('phone', phone) : null;
+    result.phone = byPhone ? shown(byPhone) : { problem: 'Enter a valid mobile number, like 0917 123 4567.' };
+    const mixed = byPhone && !byPhone.problem && byEmail && !byEmail.problem && mixedMembers(byEmail, byPhone);
+    if (mixed) result.phone = { problem: mixed, member: null };
   }
   const username = cleanString(req.query.username, 100).toLowerCase();
   if (username) result.username = USERNAME.test(username) ? { problem: await usernameConflict(username) } : { problem: 'Use 3 or more lowercase letters, numbers, dots, dashes or underscores.' };
@@ -95,7 +129,7 @@ export async function sendAdminContactCode(req, res) {
   const name = cleanString(req.body?.name, 200) || 'there';
   if (channel === 'sms' && !isSmsConfigured()) throw badRequest('Text messages are not set up on this server, so the mobile number is checked for conflicts only.');
   if (channel === 'email' && !isEmailConfigured()) throw new AppError(503, 'Email is not set up on this server, so no code can be sent.');
-  const problem = channel === 'sms' ? await phoneConflict(target) : await emailConflict(target);
+  const { problem } = await holderOf(channel === 'sms' ? 'phone' : 'email', target);
   if (problem) throw conflict(problem);
 
   const requester = Number(currentUserId(req));
@@ -192,12 +226,12 @@ export async function createAdminAccount(req, res) {
   const created = await withTransaction(async (client) => {
     // One administrator account at a time, so two cannot take the same email or number.
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', ['admin-account-create']);
-    const problem = (await usernameConflict(username, client)) || (await emailConflict(email, client)) || (await phoneConflict(phone, client));
+    const problem = (await usernameConflict(username, client)) || (await contactConflict({ email, phone }, client));
     if (problem) throw conflict(problem);
     if (!(await takeVerification(client, { id: Number(body.emailVerificationId), channel: 'email', target: email, requester }))) {
       throw badRequest('Verify the email first: send the code and enter it.');
     }
-    // The mobile number is not verified by text, only checked to be free (above).
+    // The mobile number is not verified by text, only checked (above).
     const user = (await client.query(
       `INSERT INTO users (username, email, phone, password_hash, role, account_status, must_change_password, full_name, position, created_by, created_at, updated_at)
        VALUES ($1, $2, $3, $4, 'ADMIN', 'ACTIVE', TRUE, $5, $6, $7, NOW(), NOW()) RETURNING *`,

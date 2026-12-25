@@ -12,10 +12,11 @@ const throttle = {
   clearFailures: jest.fn(),
 };
 jest.unstable_mockModule('../../src/services/loginThrottle.js', () => throttle);
-jest.unstable_mockModule('../../src/services/accountLookup.js', () => ({
+const lookup = {
   findAccountsByEmail: jest.fn(async () => []),
   findAccountsByPhone: jest.fn(async () => []),
-}));
+};
+jest.unstable_mockModule('../../src/services/accountLookup.js', () => lookup);
 const { login } = await import('../../src/controllers/authController.js');
 
 let member;
@@ -68,6 +69,33 @@ describe('Login (authController.login)', () => {
     expect(res.statusCode).toBe(401);
     expect(res.body.message).toBe('Invalid email, mobile number or password.');
     expect(throttle.registerFailure).toHaveBeenCalledWith('name:nobody@example.com', expect.objectContaining({ maxAttempts: 3 }));
+  }, 30000);
+
+  test('an administrator who is also a member: the password decides which account opens', async () => {
+    accountIs(null);
+    const officer = { ...member, id: 9, member_id: null, username: 'juan.officer', role: 'ADMIN', password_hash: await bcrypt.hash('Admin1234!', 4) };
+    lookup.findAccountsByEmail.mockResolvedValue([member, officer]);
+    const asAdmin = mockResponse();
+    await login(signIn('juan@example.com', 'Admin1234!'), asAdmin);
+    expect([asAdmin.statusCode, asAdmin.body.role]).toEqual([200, 'ADMIN']);
+    const asMember = mockResponse();
+    await login(signIn('juan@example.com', 'Pass1234!'), asMember);
+    expect([asMember.statusCode, asMember.body.role]).toEqual([200, 'MEMBER']);
+    // A wrong password counts against the administrator account.
+    const wrong = mockResponse();
+    await login(signIn('juan@example.com', 'WrongPass1!'), wrong);
+    expect(wrong.statusCode).toBe(401);
+    expect(throttle.registerFailure).toHaveBeenCalledWith('user:9', expect.objectContaining({ userId: 9 }));
+    lookup.findAccountsByEmail.mockResolvedValue([]);
+  }, 30000);
+
+  test('an email on two member accounts still signs in to neither', async () => {
+    accountIs(null);
+    lookup.findAccountsByEmail.mockResolvedValue([member, { ...member, id: 8, member_id: 4, username: 'rosa' }]);
+    const res = mockResponse();
+    await login(signIn('juan@example.com', 'Pass1234!'), res);
+    expect(res.statusCode).toBe(401);
+    lookup.findAccountsByEmail.mockResolvedValue([]);
   }, 30000);
 
   test('the third wrong password locks the account for 20 minutes', async () => {

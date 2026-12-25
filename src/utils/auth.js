@@ -73,3 +73,15 @@ export function sanitizeUser(user) {
   const { password_hash, password, reset_token_hash, token_hash, token_digest, ...safeUser } = user;
   return safeUser;
 }
+
+// An administrator who is also a member: their administrator account has the
+// email or number of their member record (allowed in Manage Users, see
+// adminAccountController.js holderOf), so exactly these two accounts match it
+// (accountLookup.js findAccountsByEmail / findAccountsByPhone).
+// Gives { admin, member } for such a pair, else null.
+export function adminAndMemberPair(matches) {
+  if (matches.length !== 2) return null;
+  const admin = matches.find((row) => row.role === 'ADMIN');
+  const member = matches.find((row) => row.role === 'MEMBER' && row.member_id);
+  return admin && member ? { admin, member } : null;
+}

@@ -6,9 +6,13 @@ jest.unstable_mockModule('../../src/config/db.js', () => db.module);
 jest.unstable_mockModule('../../src/services/emailService.js', () => mockEmailService());
 const { createAdminAccount } = await import('../../src/controllers/adminAccountController.js');
 
-function databaseHas({ usernameTaken = false, emailVerified = true } = {}) {
+// accounts / members: who has the email (by: 'email') or the number (by: 'phone'), for the conflict checks.
+function databaseHas({ usernameTaken = false, emailVerified = true, accounts = [], members = [] } = {}) {
+  const holding = (rows) => (params) => ({ rows: rows.filter((row) => row.by === (String(params[0]).includes('@') ? 'email' : 'phone')) });
   answer(db.client.query, [
     ['SELECT 1 FROM users WHERE LOWER(username) = $1', { rows: usernameTaken ? [{ '?column?': 1 }] : [] }],
+    ['FROM users u LEFT JOIN members m', holding(accounts)],
+    ['FROM members WHERE', holding(members)],
     ['FROM contact_verifications', { rows: emailVerified ? [{ id: 5 }] : [] }],
     ['INSERT INTO users', (params) => ({ rows: [{ id: 30, username: params[0], email: params[1], phone: params[2], password_hash: params[3], role: 'ADMIN' }] })],
   ]);
@@ -49,6 +53,31 @@ describe('Create administrator account (adminAccountController.createAdminAccoun
   test('refuses a username that is already taken', async () => {
     databaseHas({ usernameTaken: true });
     await expect(createAdminAccount(create(), mockResponse())).rejects.toMatchObject({ status: 409, message: 'This username is already taken.' });
+  }, 30000);
+
+  test('allows the email and number of a member: the new administrator is that member', async () => {
+    const juan = { id: 3, member_number: 'ACIFAC-2025-003', first_name: 'Juan', last_name: 'Cruz', phone: '09171234567' };
+    const account = { id: 7, role: 'MEMBER', member_id: 3, username: 'juan', member_name: 'Juan Cruz', email: 'maria@example.com', login_phone: '09171234567' };
+    databaseHas({ accounts: [{ ...account, by: 'email' }, { ...account, by: 'phone' }], members: [{ ...juan, by: 'email' }, { ...juan, by: 'phone' }] });
+    const res = mockResponse();
+    await createAdminAccount(create(), res);
+    expect(res.statusCode).toBe(201);
+  }, 30000);
+
+  test('refuses an email of one member with the number of another', async () => {
+    databaseHas({ members: [
+      { id: 3, member_number: 'ACIFAC-2025-003', first_name: 'Juan', last_name: 'Cruz', by: 'email' },
+      { id: 4, member_number: 'ACIFAC-2025-004', first_name: 'Rosa', last_name: 'Cruz', phone: '09171234567', by: 'phone' },
+    ] });
+    await expect(createAdminAccount(create(), mockResponse())).rejects.toMatchObject({
+      status: 409,
+      message: 'The email is in the record of member Juan Cruz (ACIFAC-2025-003) and the mobile number in that of Rosa Cruz (ACIFAC-2025-004). An administrator can share them only with their own member record.',
+    });
+  }, 30000);
+
+  test('still refuses the email of another administrator', async () => {
+    databaseHas({ accounts: [{ id: 2, role: 'ADMIN', username: 'liza', full_name: 'Liza Ramos', email: 'maria@example.com', by: 'email' }] });
+    await expect(createAdminAccount(create(), mockResponse())).rejects.toMatchObject({ status: 409, message: 'This email is already used by administrator Liza Ramos.' });
   }, 30000);
 
   test('refuses to create the account before the email is verified', async () => {

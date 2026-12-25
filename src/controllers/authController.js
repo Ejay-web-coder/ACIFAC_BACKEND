@@ -1,6 +1,6 @@
 import { query, withTransaction } from '../config/db.js';
 import {
-  buildAuthCookieOptions, buildResetGrantCookieOptions, digestToken, generateSecureToken, generateVerificationCode, sanitizeUser, SESSION_TTL_MS, VENDOR_SESSION_TTL_MS,
+  adminAndMemberPair, buildAuthCookieOptions, buildResetGrantCookieOptions, digestToken, generateSecureToken, generateVerificationCode, sanitizeUser, SESSION_TTL_MS, VENDOR_SESSION_TTL_MS,
   LOGIN_IP_MAX_FAILURES, LOGIN_LOCK_MINUTES, LOGIN_MAX_FAILED_ATTEMPTS, RESET_CODE_MAX_ATTEMPTS, RESET_CODE_RESEND_SECONDS, RESET_CODE_TTL_MINUTES,
   RESET_CODES_PER_EMAIL_PER_HOUR, RESET_CODES_PER_IP_PER_HOUR, RESET_GRANT_COOKIE, RESET_GRANT_TTL_MINUTES,
 } from '../utils/auth.js';
@@ -16,7 +16,7 @@ import { forgetTemporaryPassword, notifyUser } from '../services/notificationSer
 import { clearFailures, findActiveLock, registerFailure, throttleKeys } from '../services/loginThrottle.js';
 import { findAccountsByEmail, findAccountsByPhone } from '../services/accountLookup.js';
 import { ACCOUNT_INACTIVE_MESSAGE, IDLE_TIMEOUT_SECONDS, loadSession, SESSION_EXPIRED_MESSAGE } from '../middleware/auth.js';
-import { emailConflict, phoneConflict } from './adminAccountController.js';
+import { contactConflict } from './adminAccountController.js';
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const PHONE_PATTERN = /^[+0-9()\s.-]{7,30}$/;
@@ -45,17 +45,29 @@ function sendLoginLocked(res, lock) {
 // on their member record); a username or member number still works for older
 // accounts, and administrators sign in with their username or email. An email
 // or number on several accounts signs in to none: it cannot say which one.
-async function findUserByIdentifier(identifier) {
+// Except an administrator who is also a member (one person, two accounts with
+// the same email and number): the password typed says which account opens,
+// the administrator's when both have it. Gives { user, passwordOk? }:
+// passwordOk is set when the password was already checked here.
+async function findUserByIdentifier(identifier, password) {
   const named = await query(
     `SELECT u.* FROM users u LEFT JOIN members m ON m.id = u.member_id
      WHERE LOWER(u.username) = LOWER($1) OR (u.role = 'MEMBER' AND LOWER(m.member_number) = LOWER($1))
      ORDER BY (LOWER(u.username) = LOWER($1)) DESC LIMIT 1`,
     [identifier]
   );
-  if (named.rows[0]) return named.rows[0];
+  if (named.rows[0]) return { user: named.rows[0] };
   const matches = EMAIL_PATTERN.test(identifier) ? await findAccountsByEmail(identifier)
     : normalizePhilippineMobile(identifier) ? await findAccountsByPhone(identifier) : [];
-  return matches.length === 1 ? matches[0] : null;
+  const pair = adminAndMemberPair(matches);
+  if (pair) {
+    for (const row of [pair.admin, pair.member]) {
+      if (await verifyPassword(password, row.password_hash)) return { user: row, passwordOk: true };
+    }
+    // A wrong password counts against the administrator account.
+    return { user: pair.admin, passwordOk: false };
+  }
+  return { user: matches.length === 1 ? matches[0] : null };
 }
 
 function publicUser(row) {
@@ -78,7 +90,7 @@ export async function login(req, res) {
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
   if (!identifier || !password) throw badRequest('Email or mobile number and password are required.');
 
-  const user = await findUserByIdentifier(identifier);
+  const { user, passwordOk } = await findUserByIdentifier(identifier, password);
   // The lockout follows the account whichever name it is signed in with
   // (username, email or member number). Names that match no account lock the
   // same way, so a lockout never reveals whether an account exists.
@@ -100,7 +112,7 @@ export async function login(req, res) {
     return sendLoginLocked(res, activeLock);
   }
 
-  const isValidPassword = await verifyPassword(password, user?.password_hash || await getDummyHash());
+  const isValidPassword = passwordOk ?? await verifyPassword(password, user?.password_hash || await getDummyHash());
 
   if (!user || !isValidPassword) {
     const account = await registerFailure(accountKey, { ...ACCOUNT_LIMITS, userId: user?.id ?? null });
@@ -260,8 +272,12 @@ export async function updateProfile(req, res) {
     // position, so both stay filled in; their email and number stay their own.
     if (req.user.role === 'ADMIN') {
       if (!result.rows[0].full_name?.trim() || !result.rows[0].position?.trim()) throw badRequest('Enter your full name and your position in the cooperative.');
-      const problem = (email && email.toLowerCase() !== String(before.email || '').toLowerCase() && await emailConflict(email.toLowerCase(), client, userId))
-        || (phone && normalizePhilippineMobile(phone) && normalizePhilippineMobile(phone) !== normalizePhilippineMobile(before.phone) && await phoneConflict(normalizePhilippineMobile(phone), client, userId));
+      // Checked together, so they stay those of no other account and of at most one member.
+      const changed = (email && email.toLowerCase() !== String(before.email || '').toLowerCase())
+        || (phone && normalizePhilippineMobile(phone) && normalizePhilippineMobile(phone) !== normalizePhilippineMobile(before.phone));
+      const problem = changed && await contactConflict({
+        email: String(result.rows[0].email || '').toLowerCase() || null, phone: normalizePhilippineMobile(result.rows[0].phone) || null,
+      }, client, userId);
       if (problem) throw conflict(problem);
     }
     // Members' contact details live on their member record as well.
@@ -325,6 +341,14 @@ const accountCodeDigest = (userId) => digestToken(`account:${userId}`);
 
 // Why an address gets no code: it is on no account, on several (a code could
 // not say which account it resets) or on an account that is switched off.
+// An administrator who is also a member gets a code for the administrator
+// account (see resetMatches); the member password stays, and an administrator
+// can reset it from Manage Users.
+function resetMatches(matches) {
+  const pair = adminAndMemberPair(matches);
+  return pair ? [pair.admin] : matches;
+}
+
 function resetRefusal(channel, matches) {
   const what = channel === 'sms' ? 'mobile number' : 'email';
   if (matches.length === 0) {
@@ -430,7 +454,7 @@ export async function forgotPassword(req, res) {
   // gets a code; any other address is told so. Refusals still use up this
   // device's hourly allowance (under a one-off digest, so no resend cooldown
   // applies to them), so the form cannot be used to test addresses in bulk.
-  const matches = address.channel === 'sms' ? await findAccountsByPhone(address.phone) : await findAccountsByEmail(address.email);
+  const matches = resetMatches(address.channel === 'sms' ? await findAccountsByPhone(address.phone) : await findAccountsByEmail(address.email));
   const refusal = resetRefusal(address.channel, matches);
   const user = refusal ? null : matches[0];
   const code = generateVerificationCode();

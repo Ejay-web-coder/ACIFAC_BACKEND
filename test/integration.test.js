@@ -3602,16 +3602,20 @@ test('administrator accounts: name and position required, email verified, email 
   const codeIn = (text) => /(\d{6})/.exec(text)?.[1];
   const memberEmail = (await pool.query('SELECT email FROM members WHERE id = $1', [state.memberId])).rows[0].email;
 
-  // Conflicts show as the form is filled in: a member's email, a taken username.
+  // Conflicts show as the form is filled in: a taken username. A member's email
+  // is allowed (the new administrator may be that member) and the member is named.
   const check = await admin.get(`/api/admin/accounts/admin-check?email=${encodeURIComponent(memberEmail)}&username=testadmin&phone=09171239876`);
   assert.equal(check.status, 200, JSON.stringify(check.data));
-  assert.match(check.data.email.problem, /already used|record of member/);
+  assert.equal(check.data.email.problem, null);
+  assert.match(check.data.email.member, /Juan Dela Cruz/);
   assert.match(check.data.username.problem, /taken/);
   assert.equal(check.data.phone.problem, null);
   assert.equal(check.data.smsAvailable, false, 'the mobile number is not verified by text');
   // Offered: the three officers; any other position (like Treasurer below) is typed in.
   assert.deepEqual(check.data.positions, ['Chairperson', 'Vice Chairperson', 'Secretary']);
-  assert.equal((await admin.post('/api/admin/accounts/admin-verifications', { channel: 'email', value: memberEmail })).status, 409);
+  // An administrator's email is refused.
+  const adminEmail = (await admin.get('/api/auth/me')).data.user.email;
+  if (adminEmail) assert.equal((await admin.post('/api/admin/accounts/admin-verifications', { channel: 'email', value: adminEmail })).status, 409);
 
   // The email: a code is sent, a wrong one is refused, the right one verifies it.
   const emailCode = await admin.post('/api/admin/accounts/admin-verifications', { channel: 'email', value: 'Treasurer.Officer@acifac.ph', name: 'Liza Ramos' });
@@ -3665,6 +3669,61 @@ test('administrator accounts: name and position required, email verified, email 
   // Another administrator can be switched off, and then cannot sign in.
   assert.equal((await admin.patch(`/api/admin/accounts/${created.data.user.id}/status`, { status: 'INACTIVE' })).status, 200);
   assert.notEqual((await new Client().post('/api/auth/login', { usernameOrEmail: 'liza.ramos', password: 'Treasurer1!' })).status, 200);
+});
+
+test('an administrator who is also a member: same email and number, the password picks the account', { skip }, async () => {
+  const codeIn = (text) => /(\d{6})/.exec(text)?.[1];
+  const { hashPassword } = await import('../src/utils/password.js');
+  // A member with a login account (the email on the account and on the member record).
+  const pedro = (await pool.query(
+    `INSERT INTO members (member_number, first_name, last_name, email, phone, address, membership_date, share_capital, status, farm_area_ha, date_of_birth)
+     VALUES ('ACIFAC-2026-950', 'Pedro', 'Officer', 'pedro.officer@example.com', '0917 555 0950', 'Purok 5', '2026-01-15', 0, 'active', 1, '1980-02-02') RETURNING id`
+  )).rows[0];
+  await pool.query(`INSERT INTO users (member_id, username, email, password_hash, role, account_status) VALUES ($1, 'pedro.member', 'pedro.officer@example.com', $2, 'MEMBER', 'ACTIVE')`, [pedro.id, await hashPassword('PedroMember1!')]);
+
+  const check = await admin.get('/api/admin/accounts/admin-check?email=pedro.officer%40example.com&phone=09175550950');
+  assert.equal(check.status, 200, JSON.stringify(check.data));
+  assert.deepEqual([check.data.email.problem, check.data.phone.problem], [null, null]);
+  assert.equal(check.data.email.member, 'Pedro Officer (ACIFAC-2026-950)');
+  assert.equal(check.data.phone.member, 'Pedro Officer (ACIFAC-2026-950)');
+  // Pedro's email with another member's number is refused: they are not one person.
+  const juanPhone = (await pool.query('SELECT phone FROM members WHERE id = $1', [state.memberId])).rows[0].phone;
+  if (juanPhone) {
+    const mixed = await admin.get(`/api/admin/accounts/admin-check?email=pedro.officer%40example.com&phone=${encodeURIComponent(juanPhone)}`);
+    assert.match(mixed.data.phone.problem, /record of member Pedro Officer .* and the mobile number in that of Juan Dela Cruz/);
+  }
+
+  const sent = await admin.post('/api/admin/accounts/admin-verifications', { channel: 'email', value: 'pedro.officer@example.com', name: 'Pedro Officer' });
+  assert.equal(sent.status, 201, JSON.stringify(sent.data));
+  const mail = await waitForMail((entry) => entry.to === 'pedro.officer@example.com' && /verify your email/i.test(entry.subject));
+  assert.equal((await admin.post(`/api/admin/accounts/admin-verifications/${sent.data.verificationId}/confirm`, { code: codeIn(mail.text) })).status, 200);
+  const created = await admin.post('/api/admin/accounts/admins', {
+    fullName: 'Pedro Officer', position: 'Secretary', username: 'pedro.admin', email: 'pedro.officer@example.com', phone: '0917 555 0950',
+    password: 'PedroAdmin1!', confirmPassword: 'PedroAdmin1!', emailVerificationId: sent.data.verificationId,
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.data));
+
+  // The email or the number opens the account whose password is typed.
+  for (const [identifier, password, role] of [
+    ['pedro.officer@example.com', 'PedroAdmin1!', 'ADMIN'], ['pedro.officer@example.com', 'PedroMember1!', 'MEMBER'],
+    ['09175550950', 'PedroAdmin1!', 'ADMIN'], ['09175550950', 'PedroMember1!', 'MEMBER'],
+  ]) {
+    const login = await new Client('10.0.9.1').post('/api/auth/login', { usernameOrEmail: identifier, password });
+    assert.equal(login.status, 200, `${identifier} ${role}: ${JSON.stringify(login.data)}`);
+    assert.equal(login.data.user.role, role);
+  }
+  assert.equal((await new Client('10.0.9.2').post('/api/auth/login', { usernameOrEmail: 'pedro.officer@example.com', password: 'Wrong-pass-1!' })).status, 401);
+
+  // A forgotten password by the email resets the administrator account.
+  const forgot = await new Client('10.0.9.3').post('/api/auth/forgot-password', { email: 'pedro.officer@example.com' });
+  assert.equal(forgot.status, 200, JSON.stringify(forgot.data));
+  const code = (await pool.query('SELECT user_id FROM password_reset_codes WHERE user_id IS NOT NULL ORDER BY id DESC LIMIT 1')).rows[0];
+  assert.equal(Number(code.user_id), Number(created.data.user.id));
+
+  // Pedro cannot be made an administrator twice.
+  assert.match((await admin.get('/api/admin/accounts/admin-check?email=pedro.officer%40example.com')).data.email.problem, /administrator Pedro Officer/);
+  // Switched off so the tests after this one count the administrators they made.
+  assert.equal((await admin.patch(`/api/admin/accounts/${created.data.user.id}/status`, { status: 'INACTIVE' })).status, 200);
 });
 
 test('member activity log: own actions, office actions, filters, privacy', { skip }, async () => {
