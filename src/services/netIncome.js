@@ -68,7 +68,8 @@ export async function netIncomeCents({ from = null, to = null } = {}, db = { que
   const loans = toCents(row.loanInterest) + toCents(row.loanPenalties);
   const others = { membershipFees: toCents(row.membershipFees), duesFines: toCents(row.duesFines), recorded: toCents(row.recordedOther) };
   const othersTotal = others.membershipFees + others.duesFines + others.recorded;
-  return { total: kadiwa + machinery + trucking + loans + othersTotal, parts: { kadiwa, machinery, trucking, loans, others: othersTotal }, others };
+  // bagSales: the harvest bags sold alone (no expenses), for the Machinery line of the Capital card.
+  return { total: kadiwa + machinery + trucking + loans + othersTotal, parts: { kadiwa, machinery, trucking, loans, others: othersTotal }, others, bagSales: toCents(row.bagSales) };
 }
 
 export const centsToNumber = (cents) => Number(centsToString(cents));

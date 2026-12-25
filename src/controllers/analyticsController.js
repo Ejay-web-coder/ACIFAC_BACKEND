@@ -573,7 +573,7 @@ export async function getDashboard(req, res) {
       // as share capital, savings deposits, loan payments and business income,
       // and goes out as savings withdrawals, loans released and expenses:
       //   Share Capital  contributions          Savings  deposits - withdrawals
-      //   Loans          payments - released    Machinery  fees collected + bag sales + other income - expenses
+      //   Loans          payments - released    Machinery  harvest bags sold (Bag Sales), expenses not taken off
       //   Kadiwa Store   net sales (sales - expenses - cost of goods)
       //   Trucking       the trucking record's net income (maintenance + coop share)
       //   Kadiwa puhunan the capital given to the store branches, out until returned
@@ -584,7 +584,8 @@ export async function getDashboard(req, res) {
           { key: 'shareCapital', label: 'Share Capital', amount: toCents(row.shareCapital) },
           { key: 'savings', label: 'Savings', amount: toCents(row.savings) },
           { key: 'loans', label: 'Loans (collected - released)', amount: toCents(row.loanCash) },
-          { key: 'machinery', label: 'Machinery', amount: allTimeIncome.parts.machinery },
+          // Machinery: the harvest bags sold (Bag Sales), all time; the expenses are not taken off.
+          { key: 'machinery', label: 'Machinery', amount: allTimeIncome.bagSales },
           { key: 'kadiwa', label: 'Kadiwa Store', amount: allTimeIncome.parts.kadiwa },
           { key: 'trucking', label: 'Trucking', amount: allTimeIncome.parts.trucking },
           { key: 'kadiwaCapital', label: 'Kadiwa Store puhunan (out)', amount: -toCents(row.kadiwaCapital) },

@@ -3419,7 +3419,9 @@ test('dashboard and analytics use real data', { skip }, async () => {
       (SELECT COALESCE(SUM(CASE WHEN transaction_type = 'withdrawal' THEN -amount ELSE amount END), 0) FROM savings_transactions) AS savings,
       (SELECT COALESCE(SUM(amount), 0) FROM loan_payments) - (SELECT COALESCE(SUM(amount), 0) FROM loans) AS loans`)).rows[0];
   assert.deepEqual([byKey.shareCapital, byKey.savings, byKey.loans], [Number(sql.shares), Number(sql.savings), Number(sql.loans)]);
-  assert.deepEqual([byKey.machinery, byKey.kadiwa, byKey.trucking], [parts.machinery, parts.kadiwa, parts.trucking], 'the same cash as in the net income');
+  assert.deepEqual([byKey.kadiwa, byKey.trucking], [parts.kadiwa, parts.trucking], 'the same cash as in the net income');
+  const bagSales = (await pool.query('SELECT COALESCE(SUM(amount), 0) AS total FROM machinery_bag_sales')).rows[0].total;
+  assert.equal(byKey.machinery, Number(bagSales), 'Machinery in the capital is the bag sales alone, no expenses');
   assert.equal(Math.round(capital.total * 100), capital.parts.reduce((sum, part) => sum + Math.round(part.amount * 100), 0));
 
   // Others: membership fees, absence fines and transfer fees collected, and other income the office records.
