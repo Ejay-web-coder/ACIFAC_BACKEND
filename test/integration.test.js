@@ -3353,6 +3353,20 @@ test('dashboard and analytics use real data', { skip }, async () => {
   assert.equal(dashboard.status, 200);
   assert.equal(dashboard.data.stats.totalMembers, 3); // two registered directly, one from a scanned membership form
   assert.ok(dashboard.data.recentActivities.length > 0);
+  // Collectible: the unpaid fees of the tractor/rotavator services only; a harvester's are left out.
+  const collectible = async () => (await admin.get('/api/admin/dashboard')).data.stats.machineryCollectible;
+  const dueBefore = await collectible();
+  const addDue = (type, fee, paid) => pool.query(
+    `WITH machine AS (SELECT id FROM machinery WHERE lower(type) LIKE $1 ORDER BY id LIMIT 1),
+          service AS (INSERT INTO machinery_services (machinery_id, service_type, service_date, cropping_period, year, client_category, client_name, unit, area_ha, rate_used, fee_amount)
+                      SELECT id, 'Collectible test', '2025-06-01', '1st', 2025, 'non_member', 'Collectible Test', 'per_ha', 1, $2, $2 FROM machine RETURNING id)
+     INSERT INTO machinery_service_payments (service_id, amount, payment_date) SELECT id, $3, '2025-06-01' FROM service RETURNING service_id`, [type, fee, paid]);
+  assert.equal((await addDue('%rotavator%', 4000, 1500)).rowCount, 1);
+  assert.equal((await addDue('%harvester%', 900, 100)).rowCount, 1);
+  const dueAfter = await collectible();
+  assert.deepEqual([dueAfter.balance - dueBefore.balance, dueAfter.collected - dueBefore.collected, dueAfter.unpaidServices - dueBefore.unpaidServices], [2500, 1500, 1]);
+  await pool.query(`DELETE FROM machinery_services WHERE service_type = 'Collectible test'`);
+  assert.deepEqual(await collectible(), dueBefore);
   const analytics = await admin.get('/api/admin/analytics?from=2000-01-01&to=2999-12-31');
   assert.equal(analytics.status, 200, JSON.stringify(analytics.data));
   // The loans paid off so far (tests that lend again settle the member's open loan).

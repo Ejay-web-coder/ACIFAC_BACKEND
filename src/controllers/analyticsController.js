@@ -522,6 +522,9 @@ export async function getDashboard(req, res) {
         (SELECT COALESCE(SUM(amount), 0) FROM loan_payments) - (SELECT COALESCE(SUM(amount), 0) FROM loans) AS "loanCash",
         -- The capital (puhunan) given to the Kadiwa store branches and not returned yet.
         (SELECT COALESCE(SUM(capital), 0) FROM kadiwa_branches) AS "kadiwaCapital",
+        -- Collectible: the unpaid fees of the tractor/rotavator services only (no harvesters), all time,
+        -- as a debt from an earlier year is still to be collected.
+        machinery_due.*,
         -- PCIC income: one amount an administrator types in (Capital > PCIC Income), and who last set it.
         (SELECT amount FROM pcic_income WHERE id) AS "pcicIncome",
         (SELECT updated_at FROM pcic_income WHERE id) AS "pcicIncomeUpdatedAt",
@@ -534,6 +537,13 @@ export async function getDashboard(req, res) {
         (SELECT COUNT(*)::int FROM payment_submissions WHERE status = 'pending') AS "pendingOnlinePayments",
         (SELECT COUNT(*)::int FROM machinery_operations WHERE status = 'scheduled') AS "scheduledOperations",
         (SELECT COUNT(*)::int FROM kadiwa_inventory WHERE stock <= reorder_level AND deleted_at IS NULL) AS "lowStockItems"
+      FROM (
+        SELECT COALESCE(SUM(s.balance), 0) AS "machineryCollectible",
+               COALESCE(SUM(s.amount_paid), 0) AS "machineryCollected",
+               (COUNT(*) FILTER (WHERE s.balance > 0))::int AS "machineryUnpaidServices"
+        FROM machinery_services s JOIN machinery m ON m.id = s.machinery_id
+        WHERE lower(m.type || ' ' || m.name) ~ '(tractor|rotavator)' AND lower(m.type || ' ' || m.name) !~ 'harvest'
+      ) machinery_due
     `, [`${year}-01-01`, `${year}-12-31`]),
     // Members by their share capital now, in bands (the top one PHP 20,000 and up).
     query(`
@@ -576,6 +586,8 @@ export async function getDashboard(req, res) {
       shareCapitalByYear: { year, carried: toNumber(row.shareCapitalCarried), added: toNumber(row.shareCapitalAdded) },
       savings: toNumber(row.savings),
       kadiwaCapital: toNumber(row.kadiwaCapital),
+      // The Collectible card: tractor/rotavator service fees not paid yet, and what was collected of them so far.
+      machineryCollectible: { balance: toNumber(row.machineryCollectible), collected: toNumber(row.machineryCollected), unpaidServices: row.machineryUnpaidServices },
       pcicIncome: { amount: toNumber(row.pcicIncome), updatedAt: row.pcicIncomeUpdatedAt, updatedBy: row.pcicIncomeUpdatedBy },
       // The cooperative's capital: the cash it holds, all time. Money comes in
       // as share capital, savings deposits, loan payments and business income,
