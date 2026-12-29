@@ -5413,6 +5413,19 @@ test('dues: savings per meeting (no share capital), absence fines, transfer fee,
   await assert.rejects(pool.query(`INSERT INTO member_dues (member_id, kind, amount, due_date) VALUES ($1, 'share_capital', 250, $2)`, [pia, today]), /member_dues_meeting_kinds/);
   await assert.rejects(pool.query(`UPDATE member_dues SET waived_at = NOW(), waive_reason = ' ' WHERE id = $1`, [piaDues[1]]), /member_dues_/);
   await assert.rejects(pool.query(`INSERT INTO member_dues (member_id, kind, amount, due_date, activity_id) VALUES ($1, 'savings', 50, $2, $3)`, [pia, today, id]), (error) => error.code === '23505');
+
+  // One receipt for a savings deposit and the dues, then for another dues payment: the savings are added each time.
+  const quinSavings = (await duesOf(quin)).filter((due) => due.kind === 'savings' && !due.payment_id && !due.waived_at).map((due) => due.id);
+  assert.equal(quinSavings.length, 2);
+  assert.equal((await admin.post('/api/members/savings', { memberId: quin, amount: '500', date: today, paymentMethod: 'Cash', reference: 'OR-ONE' })).status, 201);
+  for (const dueId of quinSavings) {
+    const sameReceipt = await admin.post('/api/dues/payments', { memberId: quin, dueIds: [dueId], paymentDate: today, paymentMethod: 'Cash', reference: 'or-one' });
+    assert.equal(sameReceipt.status, 201, JSON.stringify(sameReceipt.data));
+    assert.equal(sameReceipt.data.payments[0].reference, 'or-one', 'the dues payment keeps the receipt number');
+  }
+  assert.equal((await admin.get(`/api/members/${quin}/savings`)).data.summary.balance, 600);
+  assert.deepEqual((await pool.query('SELECT amount::text, reference_number, notes FROM savings_transactions WHERE member_id = $1 ORDER BY id', [quin])).rows.slice(1),
+    quinSavings.map(() => ({ amount: '50.00', reference_number: null, notes: 'Meeting dues: Dues paid at the office (1 due). OR / reference or-one.' })));
 });
 
 test('absence fines: PHP 400 for a meeting and PHP 1,000 for a General Assembly, set by the office; ticking General Assembly after the dues changes the unpaid fines', { skip }, async () => {

@@ -196,14 +196,23 @@ export async function insertDuesPayment(client, req, { memberId, dueIds, payment
   const totalCents = sum();
   const count = `${dues.length} ${dues.length === 1 ? 'due' : 'dues'}`;
   const note = notes || (paymentMethod === DUES_PAYMENT_METHOD ? `Dues paid at the office (${count}).` : `Dues paid online by ${paymentMethod} (${count}).`);
+  // One receipt (OR) may cover more than one record of the member, e.g. a deposit and these dues, but a
+  // reference number is kept once per member in each ledger: cash dues then name it in the notes, so the
+  // savings are still added. An online payment's number stays refused, as it may be the same money twice.
+  const ledgerEntry = async (table) => {
+    const taken = reference && paymentMethod === DUES_PAYMENT_METHOD
+      && (await client.query(`SELECT 1 FROM ${table} WHERE member_id = $1 AND LOWER(reference_number) = LOWER($2)`, [memberId, reference])).rows[0];
+    return { reference: taken ? null : reference, notes: `Meeting dues: ${note}${taken ? ` OR / reference ${reference}.` : ''}` };
+  };
   let shareContributionId = null;
   let savingsTransactionId = null;
   if (sum('share_capital')) {
-    const share = await insertShareContribution(client, req, memberId, { amountCents: sum('share_capital'), contributionDate: paymentDate, paymentMethod, referenceNumber: reference, notes: `Meeting dues: ${note}` });
+    const entry = await ledgerEntry('share_contributions');
+    const share = await insertShareContribution(client, req, memberId, { amountCents: sum('share_capital'), contributionDate: paymentDate, paymentMethod, referenceNumber: entry.reference, notes: entry.notes });
     shareContributionId = share.contribution.id;
   }
   if (sum('savings')) {
-    const savings = await insertSavingsDeposit(client, req, { memberId, amountCents: sum('savings'), date: paymentDate, paymentMethod, reference, notes: `Meeting dues: ${note}` });
+    const savings = await insertSavingsDeposit(client, req, { memberId, amountCents: sum('savings'), date: paymentDate, paymentMethod, ...(await ledgerEntry('savings_transactions')) });
     savingsTransactionId = savings.record.id;
   }
   const payment = (await client.query(
