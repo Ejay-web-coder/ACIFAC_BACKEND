@@ -53,7 +53,7 @@ async function lockYear(client, yearId) {
 }
 
 function refuseClosed(year) {
-  if (year.is_closed) throw conflict(`${year.year} is closed. Reopen it under Settings > Years to change its entries.`);
+  if (year.is_closed) throw conflict(`${year.year} is closed. Reopen it under Settings > Year and balance to change its entries.`);
 }
 
 async function categoryMap(client) {
@@ -182,7 +182,7 @@ export async function updateCashInBank(req, res) {
   if (!clear && cents === null) throw badRequest('Enter the cash in bank as an amount with at most two decimals.');
   const row = await withTransaction(async (client) => {
     const year = await lockYear(client, id);
-    if (year.is_closed) throw conflict(`${year.year} is closed. Reopen it under Settings > Years to change its cash in bank.`);
+    if (year.is_closed) throw conflict(`${year.year} is closed. Reopen it under Settings > Year and balance to change its cash in bank.`);
     const before = (await client.query('SELECT cash_in_bank::text AS amount FROM ledger_years WHERE id = $1', [id])).rows[0].amount;
     const after = cents === null ? null : centsToString(cents);
     if ((before === null ? null : toCents(before)) !== cents) {
@@ -295,7 +295,7 @@ export async function deleteCategory(req, res) {
     const before = (await client.query('SELECT id, type, name FROM ledger_categories WHERE id = $1 FOR UPDATE', [id])).rows[0];
     if (!before) throw notFound('Category not found.');
     const uses = Number((await client.query('SELECT COUNT(*) FROM ledger_entry_lines WHERE category_id = $1', [id])).rows[0].count);
-    if (uses) throw conflict(`${before.name} is used on ${uses} ${uses === 1 ? 'entry' : 'entries'}. Deactivate it instead.`);
+    if (uses) throw conflict(`${before.name} is used on ${uses} ${uses === 1 ? 'entry' : 'entries'}. Turn it off instead.`);
     await client.query('DELETE FROM ledger_categories WHERE id = $1', [id]);
     await audit(client, req, { action: 'CATEGORY_DELETED', oldValues: { type: before.type, name: before.name } });
   });

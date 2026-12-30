@@ -183,7 +183,7 @@ test('cash ledger: categories are added, renamed, reordered and deactivated; a u
   assert.equal(entry.status, 201);
   const refused = await office.delete(`${API}/categories/${added.data.data.id}`);
   assert.equal(refused.status, 409);
-  assert.match(refused.data.message, /Deactivate it instead/);
+  assert.match(refused.data.message, /Turn it off instead/);
   assert.equal((await office.patch(`${API}/categories/${added.data.data.id}`, { isActive: false })).data.data.isActive, false);
 
   // A deactivated category is not offered for new amounts, but an entry that has it can still be edited.
