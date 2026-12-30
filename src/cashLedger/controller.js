@@ -540,6 +540,19 @@ export async function createImport(req, res) {
   return res.status(201).json({ success: true, data: result, message: `${result.entryCount} entries imported.` });
 }
 
+// Removes an import's entries (edited ones too; entries typed in by hand have no
+// import id and stay). The beginning balance it set goes back to what it was,
+// unless it was changed again since. `year` and `row` are locked by the caller.
+async function removeImported(client, year, row) {
+  const removed = (await client.query('DELETE FROM ledger_entries WHERE import_id = $1', [row.id])).rowCount;
+  const set = row.summary?.beginningBalanceSet;
+  const restored = (set && toCents(set) === toCents(year.beginning_balance) ? row.summary.previousBeginningBalance : null) ?? null;
+  if (restored !== null) {
+    await client.query('UPDATE ledger_years SET beginning_balance = $2::numeric, beginning_carried = $3, updated_at = NOW() WHERE id = $1', [year.id, restored, row.summary.previousBeginningCarried === true]);
+  }
+  return { removed, restored };
+}
+
 // DELETE /api/cash-ledger/imports/:id : undoes the whole import. Its entries go,
 // edited ones too; entries typed in by hand stay. The beginning balance the
 // import set goes back to what it was, unless it was changed again since.
@@ -552,16 +565,33 @@ export async function undoImport(req, res) {
     const row = (await client.query('SELECT id, file_name, summary, undone_at FROM ledger_imports WHERE id = $1 FOR UPDATE', [id])).rows[0];
     if (row.undone_at) throw conflict('This import was already undone.');
     refuseClosed(year);
-    const removed = (await client.query('DELETE FROM ledger_entries WHERE import_id = $1', [id])).rowCount;
-    const set = row.summary?.beginningBalanceSet;
-    const restored = set && toCents(set) === toCents(year.beginning_balance) ? row.summary.previousBeginningBalance : null;
-    if (restored !== null && restored !== undefined) {
-      await client.query('UPDATE ledger_years SET beginning_balance = $2::numeric, beginning_carried = $3, updated_at = NOW() WHERE id = $1', [year.id, restored, row.summary.previousBeginningCarried === true]);
-    }
+    const { removed, restored } = await removeImported(client, year, row);
     await client.query('UPDATE ledger_imports SET undone_at = NOW(), undone_by = $2 WHERE id = $1', [id, recorderName(req.user)]);
-    await audit(client, req, { action: 'IMPORT_UNDONE', newValues: { importId: id, fileName: row.file_name, year: year.year, entriesRemoved: removed, beginningBalanceRestored: restored ?? null } });
+    await audit(client, req, { action: 'IMPORT_UNDONE', newValues: { importId: id, fileName: row.file_name, year: year.year, entriesRemoved: removed, beginningBalanceRestored: restored } });
     await carryBalances(client, req);
     return { removed };
   });
   return res.json({ success: true, data: result, message: `Import undone: ${result.removed} ${result.removed === 1 ? 'entry' : 'entries'} removed.` });
+}
+
+// DELETE /api/cash-ledger/imports/:id/record : deletes the import from the
+// history. An undone import has no entries left, so only its record goes; an
+// import still in the ledger loses its entries too, as when it is undone.
+export async function deleteImport(req, res) {
+  const id = parseId(req.params.id, 'import ID');
+  const result = await withTransaction(async (client) => {
+    const found = (await client.query('SELECT year_id FROM ledger_imports WHERE id = $1', [id])).rows[0];
+    if (!found) throw notFound('Import not found.');
+    const year = await lockYear(client, found.year_id);
+    const row = (await client.query('SELECT id, file_name, summary, undone_at FROM ledger_imports WHERE id = $1 FOR UPDATE', [id])).rows[0];
+    if (!row) throw notFound('Import not found.');
+    refuseClosed(year);
+    const wasUndone = Boolean(row.undone_at);
+    const { removed, restored } = wasUndone ? { removed: 0, restored: null } : await removeImported(client, year, row);
+    await client.query('DELETE FROM ledger_imports WHERE id = $1', [id]);
+    await audit(client, req, { action: 'IMPORT_DELETED', newValues: { importId: id, fileName: row.file_name, year: year.year, wasUndone, entriesRemoved: removed, beginningBalanceRestored: restored } });
+    if (!wasUndone) await carryBalances(client, req);
+    return { removed };
+  });
+  return res.json({ success: true, data: result, message: result.removed ? `Import deleted: ${result.removed} ${result.removed === 1 ? 'entry' : 'entries'} removed.` : 'Import record deleted.' });
 }

@@ -268,6 +268,53 @@ test('cash ledger: an import is saved whole or not at all, and can be undone', {
   assert.equal((await office.delete(`${API}/imports/${imported.data.data.id}`)).status, 409);
 });
 
+test('cash ledger: deleting an import record takes only its own entries, never in a closed year', { skip }, async () => {
+  const year = await yearOf(2026);
+  const grants = (await categoriesByName()).get('Grants').id;
+  const receipt = (fields) => ({ entryDate: '2026-11-05', entryType: 'receipt', particulars: 'Delete test', lines: [{ categoryId: grants, amount: '100.25' }], ...fields });
+  const typed = await office.post(`${API}/entries`, receipt({ yearId: year.id, orNo: 'DEL-1' }));
+  assert.equal(typed.status, 201);
+  const before = await yearOf(2026);
+  const one = (orNo) => receipt({ orNo, source: 'Row 4' });
+  const add = async (orNo, extra = {}) => {
+    const saved = await office.post(`${API}/years/${year.id}/imports`, { fileName: 'Any name.xls', entries: [one(orNo)], summary: {}, ...extra });
+    assert.equal(saved.status, 201, saved.data?.message);
+    return saved.data.data.id;
+  };
+  const listed = async () => (await office.get(`${API}/years/${year.id}/imports`)).data.data.map((item) => item.id);
+  const kept = await add('DEL-2');
+  const withKept = await yearOf(2026);
+
+  // Undone: only the record goes.
+  const undone = await add('DEL-3');
+  assert.equal((await office.delete(`${API}/imports/${undone}`)).status, 200);
+  const first = await office.delete(`${API}/imports/${undone}/record`);
+  assert.equal(first.status, 200);
+  assert.equal(first.data.data.removed, 0);
+  assert.deepEqual(await yearOf(2026), withKept);
+  assert.equal((await office.delete(`${API}/imports/${undone}/record`)).status, 404);
+
+  // Still in the ledger: its entry and the beginning balance it set go too.
+  const active = await add('DEL-4', { beginningBalance: '555.55' });
+  assert.equal((await yearOf(2026)).beginningBalance, '555.55');
+  assert.equal((await office.patch(`${API}/years/${year.id}`, { isClosed: true })).status, 200);
+  assert.equal((await office.delete(`${API}/imports/${active}/record`)).status, 409);
+  assert.equal((await listed()).includes(active), true, 'a closed year keeps its imports');
+  assert.equal((await office.patch(`${API}/years/${year.id}`, { isClosed: false })).status, 200);
+  const second = await office.delete(`${API}/imports/${active}/record`);
+  assert.equal(second.status, 200);
+  assert.equal(second.data.data.removed, 1);
+  const after = await yearOf(2026);
+  assert.equal(after.beginningBalance, withKept.beginningBalance);
+  assert.equal(after.endingBalance, withKept.endingBalance);
+  assert.equal(after.entryCount, withKept.entryCount);
+  assert.equal((await listed()).includes(kept), true, 'other imports stay');
+
+  assert.equal((await office.delete(`${API}/imports/${kept}/record`)).status, 200);
+  assert.equal((await yearOf(2026)).entryCount, before.entryCount, 'the entry typed in by hand stays');
+  assert.equal((await office.delete(`${API}/entries/${typed.data.data.id}`)).status, 200);
+});
+
 test('cash ledger: no foreign key between the ledger tables and any other table', { skip }, async () => {
   const links = (await pool.query(
     `SELECT c.conrelid::regclass::text AS from_table, c.confrelid::regclass::text AS to_table
